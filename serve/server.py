@@ -1247,6 +1247,9 @@ class StrataEngine:
             sd = tune.get("suffix_draft")   # the DeepSeek engine's prompt lookup beside DSpark: off (0) / on (1)
             if isinstance(sd, int) and not isinstance(sd, bool) and sd in (0, 1):
                 tune_keys += f" suffix_draft={sd}"
+            lt = tune.get("lookup_trust")   # ... its trusted rounds without a draft: off (0) / on (1)
+            if isinstance(lt, int) and not isinstance(lt, bool) and lt in (0, 1):
+                tune_keys += f" lookup_trust={lt}"
             ct = tune.get("cpu_threads")   # the GLM engine's CPU lane threads (more: MAYA_GLM_CPU_LANE_MAX)
             if isinstance(ct, int) and not isinstance(ct, bool) and ct > 0:
                 tune_keys += f" cpu_threads={ct}"
