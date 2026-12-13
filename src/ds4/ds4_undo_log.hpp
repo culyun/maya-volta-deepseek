@@ -19,17 +19,22 @@ namespace strata::ds4 {
 // Only rewind the contiguous suffix of writes still present in the circular log.
 struct DraftUndoSpan {
     int64_t first = 0, end = 0;
+    int64_t origin = 0;  // first contiguous seed, independent of circular log eviction
     void seeded(int64_t p0, int n, int horizon) {
-        if (end != p0) first = p0;
+        if (end != p0) first = origin = p0;
         end = p0 + n;
         first = std::max(first, end - horizon);
     }
-    bool covers(int64_t limit, int64_t pos) const {
-        return first <= limit && limit < pos && pos == end;
+    bool covers(int64_t limit, int64_t pos, int win, int64_t prompt_end = 0) const {
+        // A long read only tapped the last window. Restoring the earlier physical
+        // ring can recover pre-gap data where an edit shortens that read. A retry
+        // re-seeds its last row before drafting, so include any pending prompt.
+        return first <= limit && limit < pos && pos == end &&
+               (origin == 0 || std::max(limit, prompt_end) - origin >= win);
     }
     void rewound(int64_t limit, bool restored) {
         end = limit;
-        if (!restored) first = limit;
+        if (!restored) first = origin = limit;
     }
 };
 

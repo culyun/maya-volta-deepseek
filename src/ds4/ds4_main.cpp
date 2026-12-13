@@ -1690,7 +1690,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 beat();
             }
             if (in_place) {
-                if (m.restore(limit)) from = (size_t) m.pos();
+                if (m.restore(limit, (int64_t) r.ids.size())) from = (size_t) m.pos();
                 else { m.reset(); from = 0; }
             } else if (back > 0) {
                 from = back;
@@ -1698,7 +1698,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             } else if (pi >= 0 && prefix_take(pi)) {
                 from = plen;
                 held.clear();
-            } else if (rs >= 0 && m.restore(limit))
+            } else if (rs >= 0 && m.restore(limit, (int64_t) r.ids.size()))
                 from = (size_t) m.pos();
             else m.reset();
         }

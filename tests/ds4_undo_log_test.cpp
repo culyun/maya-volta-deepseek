@@ -152,26 +152,37 @@ void missed_hook_fails() {
 
 static void draft_coverage() {
     strata::ds4::DraftUndoSpan span;
-    assert(!span.covers(0, 1));
+    constexpr int win = 128;
+    assert(!span.covers(0, 1, win));
     span.seeded(0, 62, 256);
     span.seeded(62, 112, 256);
-    assert(span.covers(61, 174));
-    assert(!span.covers(61, 175));  // stopped read, unseeded tail
+    assert(span.covers(61, 174, win));
+    assert(!span.covers(61, 175, win));  // stopped read, unseeded tail
     span.rewound(61, true);
-    assert(span.covers(20, 61));
+    assert(span.covers(20, 61, win));
     span.seeded(61, 512, 256);
-    assert(!span.covers(316, 573));
-    assert(span.covers(317, 573));
+    assert(!span.covers(316, 573, win));
+    assert(span.covers(317, 573, win));
     span.rewound(400, true);
-    assert(!span.covers(316, 400));  // earlier wrap is still lost
-    span.seeded(1000, 128, 256);      // a chunk seeded its last window
-    assert(!span.covers(999, 1128) && span.covers(1000, 1128));
+    assert(!span.covers(316, 400, win));  // earlier wrap is still lost
+
+    span.seeded(1000, win, 256);  // a chunk seeded its last window
+    assert(!span.covers(999, 1128, win, 1128));  // across the gap
+    assert(!span.covers(1000, 1128, win));       // physical history only
+    assert(!span.covers(1127, 1128, win));
+    assert(span.covers(1127, 1128, win, 1128));  // refill the last row
+    assert(span.covers(1000, 1128, win, 1128));  // refill a full window
+    assert(!span.covers(1000, 1128, win, 1127));
+    span.seeded(1128, 256, 256);                  // log eviction keeps the seed origin
+    assert(span.first == 1128 && span.covers(1128, 1384, win));
     span.rewound(999, false);
-    assert(!span.covers(998, 999));
+    assert(!span.covers(998, 999, win));
     span.seeded(999, 1, 256);
-    assert(span.covers(999, 1000));
+    assert(!span.covers(999, 1000, win));  // no trusted rows across a skipped restore
+    span.seeded(1000, win, 256);
+    assert(span.covers(1127, 1128, win));
     span = {};
-    assert(!span.covers(999, 1000));
+    assert(!span.covers(999, 1000, win));
 }
 
 int main() {

@@ -10354,10 +10354,11 @@ struct Model::Impl {
     // restore()'s undo-log path: rewind the ring and the compressor partials from pos back to limit (the log covers
     // it), then the same bookkeeping as restore()'s tail.  The compressed-KV source and the index keys are indexed by
     // position, so they are left in place and re-written when the prompt is read again from limit.
-    void undo_rewind(int64_t limit) {
+    void undo_rewind(int64_t limit, int64_t prompt_end) {
         const int uh = undo_h();
         const int64_t from = pos;   // (for the log line: how far back, and to where)
-        const bool draft = log_draft && (gg::iq::bundle_mask & kDraftUndoBit) && draft_span.covers(limit, pos);
+        const bool draft = log_draft && (gg::iq::bundle_mask & kDraftUndoBit) &&
+                           draft_span.covers(limit, pos, g.win, prompt_end);
         std::vector<UndoBatch> rb(devs.size());
         std::vector<CompUndoBatch> cb(devs.size());
         for (size_t i = 0; i < L.size(); ++i)
@@ -10388,7 +10389,7 @@ struct Model::Impl {
                                         (long long) draft_span.first, (long long) draft_span.end);
             undo_verify(limit, pos, draft);
         }
-        if (log_draft) draft_span.rewound(limit, draft);
+        if (log_draft && limit != pos) draft_span.rewound(limit, draft);
         pos = limit;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
@@ -10408,11 +10409,11 @@ struct Model::Impl {
                      (long long) (from - limit), (long long) from, (long long) limit, uh);
     }
 
-    bool restore(int64_t limit) {
+    bool restore(int64_t limit, int64_t prompt_end = 0) {
         const int uh = undo_h();
         // the undo-log path: rewind within the horizon (and with no spec gap in the range) instead of a full Check
         if (uh > 0 && limit > 0 && limit <= pos && pos - limit <= (int64_t) uh && limit >= undo_log_from) {
-            undo_rewind(limit);
+            undo_rewind(limit, prompt_end);
             return true;
         }
         if (uh > 0) {   // (an edit that the undo log did not cover: say why, then fall back to a Check)
@@ -24344,7 +24345,7 @@ bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, in
 }
 void Model::reset() { p_->reset(); }
 void Model::checkpoint(int slot) { p_->checkpoint(slot); }
-bool Model::restore(int64_t limit) { return p_->restore(limit); }
+bool Model::restore(int64_t limit, int64_t prompt_end) { return p_->restore(limit, prompt_end); }
 void Model::pin() { p_->pin(); }
 void Model::mark(bool shared) { p_->mark(shared); }
 int Model::marks_cap() const { return Impl::marks_cap(); }
