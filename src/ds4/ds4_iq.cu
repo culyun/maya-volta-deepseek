@@ -2,6 +2,7 @@
 // ggml's (ggml-common.h, MIT, third_party/ggml/LICENSE); the sign and grid tricks are llama.cpp's vecdotq.cuh.
 #include "ds4_iq.cuh"
 #include "ds4_iq1_codes.hpp"
+#include "ds4_iq_dn_pair.hpp"
 #include "ds4_par_exp.h"
 #include "ds4_pdl.cuh"
 #if defined(STRATA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)   // (#354; maya-mm3 builds ds4_iq.cu without it)
@@ -939,7 +940,10 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 
 // grid (n_embd / (8 RW RP), groups): RW rows of the down a warp a pass for NE entries a pass, against their int8 h ->
 // part.  PS (RP 1): as gate_up_kernel's
-template <int T, int NE, int RP = 1, bool AH = false, int RW = kDnRW, bool PS = false>
+// PAIR (RW 4): 8 lanes a row, each lane's sub-blocks in two sums - kb = lane, lane + 16, .. and lane + 8, lane + 24, ..,
+// the sums RW 2's lanes lane and lane + 8 make - added, then lanes_sum<4>: RW 2's tree (its xor-8 step that add), the
+// same bits as RW 2 with half the lanes a row (DS4 2304-wide down: 72 sub-blocks were 5 for lanes 0-7 and 4 for 8-15)
+template <int T, int NE, int RP = 1, bool AH = false, int RW = kDnRW, bool PS = false, bool PAIR = false>
 __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
 #if DS4_IQ_STRICT_FP
 #pragma clang fp contract(off)
@@ -949,6 +953,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     constexpr int LPR = 32 / RW;
     constexpr bool CT = kCodes<T, PS>;
     static_assert(!PS || RP == 1, "a persistent item: one pass of rows");
+    static_assert(!PAIR || (!PS && RP == 1 && RW == 4), "PAIR runs RW=4 without PS or RP");
     __shared__ __align__(16) uint32_t tab[kTabW<T, CT>];
     __shared__ int es[NE];
     const int lane32 = threadIdx.x & 31, lane = lane32 % LPR;
@@ -975,9 +980,10 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
                 const int row = ((bx * RP + p) * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR;
                 if (row >= a.n_embd) continue;
                 const uint8_t* d = blob + a.tr[2] + (size_t) row * rb;
-                float ad[NE];
+                float ad[NE], bd[NE];
 #pragma unroll
-                for (int i = 0; i < NE; ++i) ad[i] = 0.0f;
+                for (int i = 0; i < NE; ++i) ad[i] = bd[i] = 0.0f;
+                bool odd = false;
                 Ahead<T, AH, CT> pd;
                 if (lane < nsb) pd.load(d, lane);
                 for (int kb = lane; kb < nsb; kb += LPR) {
@@ -991,8 +997,18 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
                         if (i < ne) {
                             const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) kb * 32);
                             const int4 ha = hp[0], hb = hp[1];
-                            ad[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T>(sd, ha, hb), ad[i]);
+                            if (PAIR && odd)
+                                bd[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T>(sd, ha, hb),
+                                                        bd[i]);
+                            else
+                                ad[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T>(sd, ha, hb),
+                                                        ad[i]);
                         }
+                    if constexpr (PAIR) odd = !odd;
+                }
+                if constexpr (PAIR) {
+#pragma unroll
+                    for (int i = 0; i < NE; ++i) ad[i] = fadd_no_fma(ad[i], bd[i]);
                 }
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
@@ -1668,6 +1684,11 @@ void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
     }
     pdl_launch(gate_up_kernel<T, NE, 1, false, kGuRW, EPI>, grid, kThreads, 0, s, a, (int) grid.y);
 }
+// (down_kernel's PAIR form for the token windows' experts - opt-in: MAYA_IQ_DN_PAIR=1; off by default)
+static bool dn_pair() {
+    static const bool on = parse_dn_pair_env(std::getenv("MAYA_IQ_DN_PAIR"));
+    return on && (bundle_mask & 32768u);
+}
 template <int T, int NE>
 void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
 #if DS4_IQ_PERSIST_BUILD
@@ -1686,6 +1707,16 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
         if (rp && ah) { pdl_launch(down_kernel<T, NE, 4, true>, g4, kThreads, 0, s, a, ng); return; }
         if (rp) { pdl_launch(down_kernel<T, NE, 4, false>, g4, kThreads, 0, s, a, ng); return; }
         if (ah) { pdl_launch(down_kernel<T, NE, 1, true>, grid, kThreads, 0, s, a, ng); return; }
+    }
+    // (PAIR: 4 rows a warp, RW 2's bits - opt-in via MAYA_IQ_DN_PAIR=1 when n_ff's 32-value sub-blocks do not divide
+    //  16 evenly, e.g. DS4's 2304 -> 72 sub-blocks: RW 2 ran 5 iterations with lanes 8-15 idle on the last, PAIR's
+    //  8 lanes/row runs 9 full iterations)
+    if constexpr (dn_pair_type_ok(T, NE, kIQ3_XXS, kIQ3_S) && !kPersist<T, 0> && kDnRW == 2) {
+        if (dn_pair() && dn_pair_shape_ok(grid.x, a.n_ff)) {
+            pdl_launch(down_kernel<T, NE, 1, false, 4, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
+                       (int) grid.y);
+            return;
+        }
     }
     pdl_launch(down_kernel<T, NE>, grid, kThreads, 0, s, a, (int) grid.y);
 }
