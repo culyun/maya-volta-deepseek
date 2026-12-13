@@ -475,7 +475,7 @@ __device__ __forceinline__ float q8_words_g(const uint8_t* __restrict__ p, int* 
 
 // grid (max rows / 8, jobs): a Q8_0 matrix's rows against the jobs' int8 activations (q8_quant's: activation c of job
 // j at xq + c k, its scales at xd + c k / 32) - a warp a row, a lane a block a step, the blocks staged (ST) or read
-template <int NC, bool ST>
+template <int NC, bool ST, bool Full = false>
 __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
     pdl_wait();
     pdl_trigger();
@@ -501,7 +501,7 @@ __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
         const float dw = ST ? q8_words_s(stage[threadIdx.x >> 5], lane, v) : q8_words_g(w + (size_t) kb * kQ8Bytes, v);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
-            if (c < b.ncol) {
+            if (Full || c < b.ncol) {
                 const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
                 const int4 xa = xp[0], xb = xp[1];
                 int sum = __dp4a(v[0], xa.x, 0);
@@ -517,7 +517,7 @@ __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c)
-        if (c < b.ncol) {
+        if (Full || c < b.ncol) {
             const float v = warp_sum(acc[c]);
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
@@ -1791,8 +1791,36 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
         else pdl_launch(bf16_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
     }
 }
+// Staged Q8_0 on SM70: when the whole batch has one width the kernel needs no per-column
+// bounds checks. Keep the bucketed path for mixed widths and shapes that lost in the V100 tests.
+static bool q8_uniform(const BfJobs& jobs, int nj, int max_n, int nc, cudaStream_t stream) {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_DS4_Q8_UNIFORM");
+        return v && std::atoi(v) == 1;
+    }();
+    if (!on || !(iq::bundle_mask & 131072u) || nc > 6) return false;
+    for (int i = 0; i < nj; ++i) {
+        const auto& job = jobs.j[i];
+        if (job.ncol != nc) return false;
+        if (nc == 5 && job.k != 1280) return false;
+        if (nc == 6 && job.k != 1280 && job.k != 5120) return false;
+    }
+    const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
+    switch (nc) {
+#define Q8_FULL(N) case N: pdl_launch(q8_mv_kernel<N, true, true>, grid, kThreads, 0, stream, jobs); return true
+        Q8_FULL(1);
+        Q8_FULL(2);
+        Q8_FULL(3);
+        Q8_FULL(4);
+        Q8_FULL(5);
+        Q8_FULL(6);
+#undef Q8_FULL
+        default: return false;
+    }
+}
 void mv_set(int f, const BfJobs& J, int nj, int max_n, int max_c, bool vec, cudaStream_t s) {
     if (nj == 0) return;
+    if (f == 2 && vec && q8_uniform(J, nj, max_n, max_c, s)) return;
     if (max_c <= 1) mv_launch<1>(f, J, nj, max_n, vec, s);
     else if (max_c <= 2) mv_launch<2>(f, J, nj, max_n, vec, s);
     else if (max_c <= 4) mv_launch<4>(f, J, nj, max_n, vec, s);

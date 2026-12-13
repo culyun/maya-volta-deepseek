@@ -1718,6 +1718,17 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
             return;
         }
     }
+    // Volta TP4 divides 2304 into 768/512/512/512. Only the heavy member has the half-warp
+    // tail. Reuse the upstream PAIR tree there for the additional types seen in UD-IQ2_XXS.
+    if constexpr (kDnRW == 2 && NE <= 8 &&
+                  (T == kIQ2_XXS || T == kIQ2_XS || (T == kIQ2_S && NE > 1) || (T == kIQ3_XXS && NE == 1))) {
+        static const bool tp4 = parse_dn_pair_env(std::getenv("MAYA_DS4_DN_TP4"));
+        if (tp4 && (bundle_mask & 65536u) && a.n_ff == 768 && a.n_embd == 5120 && dn_pair_shape_ok(grid.x, a.n_ff)) {
+            pdl_launch(down_kernel<T, NE, 1, false, 4, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
+                       (int) grid.y);
+            return;
+        }
+    }
     pdl_launch(down_kernel<T, NE>, grid, kThreads, 0, s, a, (int) grid.y);
 }
 // kernels for 2, 3 and 6 entries an expert (MAYA_IQ_NE_EXACT=0: 1 / 4 / 8 / 16 alone), the same bits
