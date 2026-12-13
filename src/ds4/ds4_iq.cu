@@ -1932,7 +1932,6 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
 }  // namespace
 
 bool supported(int t) { return t != kQ6_K && t != kQ8_0 && block_bytes(t) > 0; }
-unsigned bundle_mask = ~0u;
 bool mv_supported(int t) { return block_bytes(t) > 0; }
 
 int block_bytes(int t) {

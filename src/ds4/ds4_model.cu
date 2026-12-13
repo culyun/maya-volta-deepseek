@@ -26,9 +26,6 @@
 #include "ds4_draft_placement.hpp"
 
 #include "ds4_gguf.cuh"
-#if defined(STRATA_USE_HIP)
-#include "ds4_iq.cuh"
-#endif
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_iq.cuh"
 #include "ds4_kernels.cuh"

@@ -35,10 +35,10 @@ constexpr float kOaiAlpha = 1.702f;
 
 /// Whether the routed experts' kernels take this ggml type.
 bool supported(int type);
+/// Per-request mask for opt-in decode paths. Shared by IQ and standalone DS4 kernels
+/// (including the test targets that link only the latter). The default honors all flags.
+inline unsigned bundle_mask = ~0u;
 /// Whether the GEMVs and FP16 rows take it (the experts' types and the dense ones: Q8_0, Q6_K).
-/// The decode bundle's switches a request leaves on (its bundle=MASK, for paired A/Bs; ~0 = as the environment set
-/// them): 1 Q6_K rows, 2 HC_MSN, 4 ROUTE_WARP, 8 PUB_FOLD, 16 KV_ONE, 32 FIN_FOLD, 64 ROUTER_ROWS
-extern unsigned bundle_mask;
 bool mv_supported(int type);
 /// Values a block of the type (32: Q8_0, IQ4_NL; 256: the others).
 inline int block_values(int type) { return type == kQ8_0 || type == kIQ4_NL ? 32 : 256; }
