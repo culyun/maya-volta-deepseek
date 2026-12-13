@@ -49,6 +49,7 @@
 #include "ds4_prompt_mem.hpp"
 #include "ds4_ram_slice.hpp"
 #include "ds4_store.hpp"
+#include "ds4_undo_log.hpp"
 #include "ds4_vision.cuh"
 #include "strata/kernels/cpu/exl3_cpu.hpp"
 #include "strata/kernels/exl3.hpp"
@@ -1618,6 +1619,8 @@ struct Model::Impl {
     // window's accepted rows are not logged (spec_win), so undo_log_from advances past them in rollback(); restore()
     // rewinds from the log only at or after it, else it falls back to a full Check.
     int64_t undo_log_from = 0;
+    DraftUndoSpan draft_span;
+    bool log_draft = false;   // one conversation only, and only with a pinned host log
     struct Check {                    // the state at a position: every window ring, the compressors' partial groups
         int64_t pos = -1;
         std::vector<std::vector<uint8_t>> win;
@@ -7057,12 +7060,16 @@ struct Model::Impl {
                 }
             }
             if (!dalloc(d, l.win, (size_t) g.win * win_rb(), err, &d.caches)) return false;
-            if (undo_h() > 0 && !l.mtp) {   // (the undo log's overwritten rows: H ring rows + H compressor slot rows)
+            if (l.mtp && o.seqs == 1 && undo_h() >= g.win && undo_host() && g.nl + g.n_mtp <= kMaxRingBatch) {
+                const char* v = ds4_env("DS4_UNDO_DRAFT");
+                log_draft = v && std::atoi(v) == 1;
+            }
+            if (undo_h() > 0 && (!l.mtp || log_draft)) {
                 const bool host = undo_host();
                 if (host ? !hmap(l.undo_ring, (size_t) undo_h() * win_rb(), err)
                          : !dalloc(d, l.undo_ring, (size_t) undo_h() * win_rb(), err))
                     return false;
-                if (l.kv_src && l.ratio > 1 &&
+                if (!l.mtp && l.kv_src && l.ratio > 1 &&
                     (host ? (!hmap(l.undo_kv, (size_t) undo_h() * g.hd, err) ||
                              !hmap(l.undo_sc, (size_t) undo_h() * g.hd, err))
                           : (!dalloc(d, l.undo_kv, (size_t) undo_h() * g.hd, err) ||
@@ -10050,6 +10057,7 @@ struct Model::Impl {
         ctoks.clear();
         slot_held = false;
         undo_log_from = 0;
+        draft_span = {};
         ck[0].pos = ck[1].pos = ck[2].pos = -1;
         mk.clear();
         for (Layer& l0 : L)
@@ -10237,7 +10245,7 @@ struct Model::Impl {
     // value ring_undo_batch/comp_undo_batch must have written for it (the per-slot p_min formulation in
     // ds4_undo_log.hpp).  One ring layer and one compressor per device: a systematic (missed-hook) fault shows up at
     // once; a one-off would need the whole set.  Rewinds are rare, so the blocking read-back is moot.
-    bool undo_verify(int64_t limit, int64_t hi) {
+    bool undo_verify(int64_t limit, int64_t hi, bool draft) {
         const int uh = undo_h();
         if (uh <= 0) return true;
         const bool uhost = undo_host();
@@ -10261,7 +10269,7 @@ struct Model::Impl {
                     if (rl == nullptr && l.undo_ring != nullptr) rl = &l;
                     if (cl == nullptr && l.undo_kv != nullptr) cl = &l;
                 }
-            if (rl != nullptr) {
+            auto verify_ring = [&](const Layer* rl) {
                 const int win = g.win;
                 const size_t rb = win_rb();
                 std::vector<uint8_t> ring((size_t) win * rb), row(rb);
@@ -10277,6 +10285,15 @@ struct Model::Impl {
                     ++checked;
                     if (std::memcmp(ring.data() + (size_t) s * rb, row.data(), rb) != 0) ++bad;
                 }
+                return true;
+            };
+            if (rl && !verify_ring(rl)) return false;
+            if (draft) {
+                for (int il = g.nl; il < g.nl + g.n_mtp; ++il)
+                    for (int m = 0; m < L[(size_t) il].nm; ++m) {
+                        const Layer& l = member(L[(size_t) il], m);
+                        if (l.dev == (int) di && l.undo_ring && !verify_ring(&l)) return false;
+                    }
             }
             if (cl != nullptr) {
                 const int ratio = cl->ratio;
@@ -10306,12 +10323,13 @@ struct Model::Impl {
     void undo_rewind(int64_t limit) {
         const int uh = undo_h();
         const int64_t from = pos;   // (for the log line: how far back, and to where)
+        const bool draft = log_draft && (gg::iq::bundle_mask & kDraftUndoBit) && draft_span.covers(limit, pos);
         std::vector<UndoBatch> rb(devs.size());
         std::vector<CompUndoBatch> cb(devs.size());
         for (size_t i = 0; i < L.size(); ++i)
             for (int m = 0; m < L[i].nm; ++m) {
                 Layer& l = member(L[i], m);
-                if (l.undo_ring != nullptr) {
+                if (l.undo_ring != nullptr && (!l.mtp || draft)) {
                     UndoBatch& b = rb[(size_t) l.dev];
                     b.ring[b.n] = l.win;
                     b.log[b.n++] = l.undo_ring;
@@ -10331,7 +10349,12 @@ struct Model::Impl {
             if (cb[di].n > 0) comp_undo_batch(cb[di], limit, pos, uh, g.hd, devs[di].st);
             cudaStreamSynchronize(devs[di].st);
         }
-        if (undo_verify_on()) undo_verify(limit, pos);   // (pos is still the pre-rewind end here)
+        if (undo_verify_on()) {
+            if (log_draft) std::fprintf(stderr, "undo-draft: %s log [%lld,%lld)\n", draft ? "restore" : "skip",
+                                        (long long) draft_span.first, (long long) draft_span.end);
+            undo_verify(limit, pos, draft);
+        }
+        if (log_draft) draft_span.rewound(limit, draft);
         pos = limit;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
@@ -10388,6 +10411,7 @@ struct Model::Impl {
             cudaStreamSynchronize(d.st);
         }
         pos = c.pos;
+        draft_span = {};
         if (undo_log_from > pos) undo_log_from = pos;   // (a checkpoint fallback below a slot-loaded conversation's
                                                         //  load point must not leave the log's floor past the state;
                                                         //  8BO.3: a stale floor made every later rewind miss)
@@ -10775,6 +10799,7 @@ struct Model::Impl {
             return false;
         }
         pos = n_pos;
+        draft_span = {};
         undo_log_from = pos;   // (the slot's ring/compressor were loaded, not the undo log: trust it only from here)
         toks.swap(toks_in);
         ctoks.resize((size_t) pos);
@@ -17361,7 +17386,7 @@ struct Model::Impl {
                     fk.dst = d.ext + (size_t) g.win * HD;
                     fk.dst_stride = HD;
                     finish(d.kvr, n, HD, HD, fk, d.st);
-                    ext_to_ring(d.ext, l.win, p0, g.win, n, HD, d.st);
+                    ext_to_ring(d.ext, l.win, p0, g.win, n, HD, d.st, nullptr, l.undo_ring, undo_h());
                 }
             return true;
         };
@@ -17380,6 +17405,14 @@ struct Model::Impl {
         return true;
     }
     bool seed_drafter(int64_t p0, int n, int row0, std::string& err) {
+        const bool ok = seed_drafter_rows(p0, n, row0, err);
+        if (log_draft) {
+            if (!ok) draft_span = {};
+            else if (n > 0) draft_span.seeded(p0, n, undo_h());
+        }
+        return ok;
+    }
+    bool seed_drafter_rows(int64_t p0, int n, int row0, std::string& err) {
         if (g.n_mtp > 0 && n > 0 && n <= kWin && dump_d == nullptr && par && host_par()) return seed_par(p0, n, row0, err);
         post_flush();
         if (g.n_mtp == 0 || n <= 0) return true;
@@ -17437,7 +17470,7 @@ struct Model::Impl {
                 fk.dst = d.ext + (size_t) g.win * HD;
                 fk.dst_stride = HD;
                 finish(d.kvr, na, HD, HD, fk, d.st);
-                ext_to_ring(d.ext, l.win, p0 + a, g.win, na, HD, d.st);
+                ext_to_ring(d.ext, l.win, p0 + a, g.win, na, HD, d.st, nullptr, l.undo_ring, undo_h());
             }
         }
         return true;

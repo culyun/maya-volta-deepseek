@@ -26,6 +26,7 @@
 #include "ds4_marks.hpp"
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
+#include "ds4_undo_log.hpp"
 #include "ds4_model.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_watchdog.hpp"
@@ -2015,6 +2016,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // counter ran on across requests: a seed was not reproducible); without one the stream runs on as before
         if (r.seed != 0) counter = 0;
         Prompt P;
+        // A/B: the rewind belongs to the incoming request, before its decode mask takes effect.
+        constexpr unsigned rewind_bit = strata::ds4::kDraftUndoBit;
+        auto& mask = strata::ds4::gguf::iq::bundle_mask;
+        mask = (mask & ~rewind_bit) | (r.bundle & rewind_bit);
         if (!prompt_in(r, geni, "", [&in] { return in.stop.load(); }, P)) continue;
         const double t0 = P.t0;
         const strata::ds4::Stats s0 = P.s0;

@@ -7,11 +7,33 @@
 // ratio (compressor), H = DS4_UNDO_LOG (0: off), and batched launches for the rewind loop.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace strata::ds4 {
+
+// The trunk sees every prompt position. DSpark is seeded only from the tail of a large
+// prompt, and a checkpoint or slot brings its rings but no history of their writes.
+// Only rewind the contiguous suffix of writes still present in the circular log.
+struct DraftUndoSpan {
+    int64_t first = 0, end = 0;
+    void seeded(int64_t p0, int n, int horizon) {
+        if (end != p0) first = p0;
+        end = p0 + n;
+        first = std::max(first, end - horizon);
+    }
+    bool covers(int64_t limit, int64_t pos) const {
+        return first <= limit && limit < pos && pos == end;
+    }
+    void rewound(int64_t limit, bool restored) {
+        end = limit;
+        if (!restored) first = limit;
+    }
+};
+
+inline constexpr unsigned kDraftUndoBit = 1u << 20;
 
 // A circular undo log over one buffer of `win` slots, horizon H tokens (0: off).  write(p, v) is the buffer's write at
 // token p; it records the overwritten slot's old value into log[p mod H], then stores v.  rewind(limit, pos) undoes the

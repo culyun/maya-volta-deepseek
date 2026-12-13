@@ -150,7 +150,32 @@ void missed_hook_fails() {
     assert(good.slot[1] != missed.slot[1]);
 }
 
+static void draft_coverage() {
+    strata::ds4::DraftUndoSpan span;
+    assert(!span.covers(0, 1));
+    span.seeded(0, 62, 256);
+    span.seeded(62, 112, 256);
+    assert(span.covers(61, 174));
+    assert(!span.covers(61, 175));  // stopped read, unseeded tail
+    span.rewound(61, true);
+    assert(span.covers(20, 61));
+    span.seeded(61, 512, 256);
+    assert(!span.covers(316, 573));
+    assert(span.covers(317, 573));
+    span.rewound(400, true);
+    assert(!span.covers(316, 400));  // earlier wrap is still lost
+    span.seeded(1000, 128, 256);      // a chunk seeded its last window
+    assert(!span.covers(999, 1128) && span.covers(1000, 1128));
+    span.rewound(999, false);
+    assert(!span.covers(998, 999));
+    span.seeded(999, 1, 256);
+    assert(span.covers(999, 1000));
+    span = {};
+    assert(!span.covers(999, 1000));
+}
+
 int main() {
+    draft_coverage();
     // (win, ratio, H, P): a 1 M context with a 4096 window, ratio-8 compressor, horizons 0 / 1024 / 2048 / 4096
     check(4096, 8, 0, 5000);
     check(4096, 8, 1024, 5000);
