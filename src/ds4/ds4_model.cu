@@ -6040,6 +6040,7 @@ struct Model::Impl {
         std::vector<int> routed_bounds;
         size_t skipped = 0, copied = 0;
         size_t pooled = 0;   // (DS4_FLOW_HELPER: EXL3 experts staged out of the helper's pool)
+        bool copy_first = false;   // (DS4_SKIP_CTL's second byte '0', tests: copy_ahead before the VRAM share, as before)
     };
     // in place (file_experts): the batches' file regions read ahead of their copies - POSIX_FADV_WILLNEED, the kernel
     // reading them in the background in large requests, where the copies alone fault the pages in a few at a time -
@@ -19134,10 +19135,15 @@ struct Model::Impl {
                 return false;
             CK(cudaEventRecord(c.freed[half], s));
             ++S.kp;
-            if (!copy_ahead(d, c, S, di, err)) return false;
+            if (S.copy_first && !copy_ahead(d, c, S, di, err)) return false;
+            // (the VRAM experts' share queued before copy_ahead, whose staging reads block this thread - the device
+            //  works through them meanwhile instead of idling; copy_ahead queues only on the copy stream, so the
+            //  compute stream's order and the sums are the same)
             const int v_to = (int) ((int64_t) L0.pv_n * (bi + 1) / nb);
             if (!run_vram(d, c, L0, l, l, b.data(), v_done, v_to, T, err)) return false;
             v_done = v_to;
+            kick(s);
+            if (!S.copy_first && !copy_ahead(d, c, S, di, err)) return false;
         }
         if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
@@ -19601,6 +19607,15 @@ struct Model::Impl {
                 if (member(l0, m).dev == di) cold += l0.host_list.size(), ++n_l;
         int sur = skip_unpicked_rows();
         if (sur == kSkipFiles) sur = file_experts ? INT_MAX : 0;   // (HIP: by where the CPU lane's experts are read)
+        // (DS4_SKIP_CTL=<file>, tests: each run reads the file's first byte - '0': no chunk waits for its routing,
+        //  as DS4_SKIP_UNPICKED_ROWS=0; anything else or no file: as configured; its second byte '0': copy_ahead
+        //  before the VRAM experts' share, as before - for a paired A/B in one process)
+        if (const char* ctl = std::getenv("DS4_SKIP_CTL"); ctl != nullptr && sur != INT_MIN)
+            if (FILE* f = std::fopen(ctl, "rb")) {
+                if (std::fgetc(f) == '0') sur = 0;
+                S.copy_first = std::fgetc(f) == '0';
+                std::fclose(f);
+            }
         if (sur == INT_MIN) {   // (DS4_SKIP_UNPICKED=alt: a run without, the next with)
             static std::atomic<unsigned> runs{0};
             sur = runs.fetch_add(1) % 2 == 1 ? INT_MAX : 0;
