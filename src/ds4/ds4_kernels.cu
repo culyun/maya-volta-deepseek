@@ -1508,6 +1508,28 @@ void index_tc_launch(int gx, int gy, cudaStream_t s, const float* q, const float
                lim, out, out_stride, ntiles);
 }
 
+#if !defined(STRATA_USE_HIP)
+// Twice the E2M1 magnitudes 0,1,2,3,4,6,8,12 all have FP16 low byte zero.
+// Select each high byte from the positive/negative tables. Code 8 is +0 as in
+// the original integer decode. Then interleave zero low bytes.
+__device__ __forceinline__ uint4 fp4_half8(uint32_t raw) {
+    uint2 pairs[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const uint32_t ix = raw >> (16 * j);
+        const uint32_t pos = __byte_perm(0x42403c00u, 0x4a484644u, ix & 0x7777u);
+        const uint32_t neg = __byte_perm(0xc2c0bc00u, 0xcac8c6c4u, ix & 0x7777u);
+        const uint32_t hi = __byte_perm(pos, neg, 0x3210u | ((ix & 0x8888u) >> 1));
+        pairs[j] = make_uint2(__byte_perm(hi, 0, 0x1404u), __byte_perm(hi, 0, 0x3424u));
+    }
+    return make_uint4(pairs[0].x, pairs[0].y, pairs[1].x, pairs[1].y);
+}
+// Nonzero byte e is 2^(e - 128). The only subnormal case is 2^-127.
+__device__ __forceinline__ float scale_exp(uint32_t e) {
+    return __uint_as_float(e < 2 ? (e << 22) : ((e - 1) << 23));
+}
+#endif
+
 // Volta (compute capability 7.x): index_score_tc_kernel's integers through the FP16 tensor cores (wmma m16n16k16, FP32
 // accumulator).  The integers (twice the E2M1 codes, at most 12 in magnitude) are exact halves, their products exact and
 // a 32-value block's sum at most 32 x 144 in FP32 - exact in any order - so each block's dot is index_score_tc_kernel's
@@ -1521,7 +1543,7 @@ template <int QT>
 constexpr size_t index_hm_smem() {
     return (size_t) (128 + QT * 32) * kIxHmLD * 2 + (size_t) (128 + QT * 32) * 4 * 4 + (size_t) 8 * 256 * 4;
 }
-template <int QT>
+template <int QT, bool Fast = false>
 __global__ void __launch_bounds__(256) index_score_hmma_kernel(const float* __restrict__ q, const float* __restrict__ w,
                                                                const uint8_t* __restrict__ kp, int heads, int n, int T,
                                                                const int* __restrict__ cand, int cand_stride, int blk,
@@ -1623,15 +1645,22 @@ __global__ void __launch_bounds__(256) index_score_hmma_kernel(const float* __re
 #pragma unroll
         for (int u = 0; u < NW; ++u) {
             const int x = threadIdx.x + u * 256, j = x / (HD / 8), c = (x % (HD / 8)) * 8;
-            __align__(16) __half hv[8];
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const uint32_t cc = (rwd[u] >> (4 * e)) & 15u;
-                const int v = (int) ((0x0C08060403020100ull >> (8 * (cc & 7u))) & 0xffu);
-                hv[e] = __int2half_rn(cc & 8u ? -v : v);
+            if constexpr (Fast) {
+                *(uint4*) (Ks + j * LD + c) = fp4_half8(rwd[u]);
+            } else {
+                __align__(16) __half hv[8];
+    #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const uint32_t cc = (rwd[u] >> (4 * e)) & 15u;
+                    const int v = (int) ((0x0C08060403020100ull >> (8 * (cc & 7u))) & 0xffu);
+                    hv[e] = __int2half_rn(cc & 8u ? -v : v);
+                }
+                *(uint4*) (Ks + j * LD + c) = *(const uint4*) hv;
             }
-            *(uint4*) (Ks + j * LD + c) = *(const uint4*) hv;
-            if ((c & 31) == 0) ek[j * NB + c / 32] = sb[u] != 0u ? ldexpf(1.0f, (int) sb[u] - 128) : 0.0f;
+            if ((c & 31) == 0) {
+                ek[j * NB + c / 32] = Fast ? scale_exp(sb[u])
+                                           : (sb[u] != 0u ? ldexpf(1.0f, (int) sb[u] - 128) : 0.0f);
+            }
         }
     };
     const int k0 = warp * 16;
@@ -1675,11 +1704,11 @@ __global__ void __launch_bounds__(256) index_score_hmma_kernel(const float* __re
                 Acc& a = acc[tq * 2 + u];
 #pragma unroll
                 for (int i = 0; i < NE; ++i) a.x[i] = fmaxf(a.x[i], 0.0f) * ws[tq * 32 + u * 16 + hc_[i]];
-                wmma::store_matrix_sync(rw, a, 16, wmma::mem_row_major);
+                wmma::store_matrix_sync(rw, a, 16, Fast ? wmma::mem_col_major : wmma::mem_row_major);
                 __syncwarp();
                 if (lane < 16)
 #pragma unroll
-                    for (int h = 0; h < 16; ++h) s += rw[lane * 16 + h];
+                    for (int h = 0; h < 16; ++h) s += rw[Fast ? h * 16 + lane : lane * 16 + h];
                 __syncwarp();
             }
             const int t = t0 + tq, ia = i0 + k0 + lane;
@@ -1692,11 +1721,15 @@ __global__ void __launch_bounds__(256) index_score_hmma_kernel(const float* __re
 #endif
 }
 template <int QT>
-void index_hm_launch(int gx, int gy, cudaStream_t s, const float* q, const float* w, const uint8_t* kp, int heads, int n,
+void index_hm_launch(bool fast, int gx, int gy, cudaStream_t s, const float* q, const float* w, const uint8_t* kp, int heads, int n,
                      int T, const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
                      int ntiles) {
-    pdl_launch(index_score_hmma_kernel<QT>, dim3(gx, gy), 256, index_hm_smem<QT>(), s, q, w, kp, heads, n, T, cand, cand_stride,
-               blk, lim, out, out_stride, ntiles);
+    if (fast)
+        pdl_launch(index_score_hmma_kernel<QT, true>, dim3(gx, gy), 256, index_hm_smem<QT>(), s, q, w, kp, heads, n, T, cand,
+                   cand_stride, blk, lim, out, out_stride, ntiles);
+    else
+        pdl_launch(index_score_hmma_kernel<QT>, dim3(gx, gy), 256, index_hm_smem<QT>(), s, q, w, kp, heads, n, T, cand, cand_stride,
+                   blk, lim, out, out_stride, ntiles);
 }
 
 // a thread a position: its key row (KF: kKvFp4p packed, or BF16) against every head's query (shared memory), relu,
@@ -4831,6 +4864,13 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
         static int sms[64] = {};
         int dev = 0;
         cudaGetDevice(&dev);
+#if !defined(STRATA_USE_HIP)
+        static const bool want_fast = [] {
+            const char* v = std::getenv("MAYA_DS4_INDEX_FAST");
+            return v && std::atoi(v) == 1;
+        }();
+        static std::atomic<uint64_t> hm_fast{0};
+#endif
         if (!(opted.load(std::memory_order_relaxed) >> dev & 1u)) {
             int major = 0;
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
@@ -4848,6 +4888,20 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
                 cudaFuncSetAttribute(index_score_hmma_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_hm_smem<2>());
                 cudaFuncSetAttribute(index_score_hmma_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_hm_smem<3>());
                 cudaFuncSetAttribute(index_score_hmma_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_hm_smem<4>());
+                if (want_fast) {
+                    int minor = -1;
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+                    if (minor == 0) {
+                        constexpr auto attr = cudaFuncAttributeMaxDynamicSharedMemorySize;
+                        if (cudaFuncSetAttribute(index_score_hmma_kernel<1, true>, attr, (int) index_hm_smem<1>()) == cudaSuccess &&
+                            cudaFuncSetAttribute(index_score_hmma_kernel<2, true>, attr, (int) index_hm_smem<2>()) == cudaSuccess &&
+                            cudaFuncSetAttribute(index_score_hmma_kernel<3, true>, attr, (int) index_hm_smem<3>()) == cudaSuccess &&
+                            cudaFuncSetAttribute(index_score_hmma_kernel<4, true>, attr, (int) index_hm_smem<4>()) == cudaSuccess)
+                            hm_fast.fetch_or(1ull << dev);
+                        else
+                            (void) cudaGetLastError();   // keep the original specialization
+                    }
+                }
                 hm_capable.fetch_or(1ull << dev);
                 std::fprintf(stderr, "ds4: GPU%d the indexer's scores on the FP16 tensor cores (DS4_INDEX_TC=1)\n", dev);
             }
@@ -4890,13 +4944,15 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
         if ((hm_capable.load(std::memory_order_relaxed) >> dev & 1u) && (gguf::iq::bundle_mask & 16384u)) {
             const int qh = cand != nullptr ? 1 : T <= 4 ? T : T <= 6 ? 3 : 4;
             const int qg = (T + qh - 1) / qh, ntiles = (n + 127) / 128;
-            const int gx = std::max(1, std::min(ntiles, 2 * sms[dev & 63] / qg));
+            const bool fast = T <= 6 && (gguf::iq::bundle_mask & (1u << 23)) &&
+                              (hm_fast.load(std::memory_order_relaxed) >> dev & 1u);
+            const int gx = std::max(1, std::min(ntiles, (fast ? 1 : 2) * sms[dev & 63] / qg));
             const uint8_t* kp = (const uint8_t*) k;
             switch (qh) {
-            case 1: index_hm_launch<1>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
-            case 2: index_hm_launch<2>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
-            case 3: index_hm_launch<3>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
-            default: index_hm_launch<4>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+            case 1: index_hm_launch<1>(fast, gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+            case 2: index_hm_launch<2>(fast, gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+            case 3: index_hm_launch<3>(fast, gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+            default: index_hm_launch<4>(fast, gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
             }
             return;
         }
