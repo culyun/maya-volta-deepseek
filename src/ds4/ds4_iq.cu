@@ -1305,7 +1305,7 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
 // Q6_K GEMVs (upstream #1292 / #1308): R = 2 rows a warp, a sub-block's activations loaded once for both.  Each row's
 // sub-blocks, fmaf order and warp_sum are mv_kernel's: the same bits.  HOLD (8 columns): the rows' sub-blocks decoded
 // first, each column's activations loaded beside its dots.  R = 1: one column, mv_kernel with the aligned-word loads.
-template <int NC, int R, bool HOLD = (NC >= 8)>
+template <int NC, int R, bool HOLD = (NC >= 8), bool Full = false, int K = 0>
 __global__ void __launch_bounds__(kThreads, R > 1 && (NC <= 4 || HOLD) ? 3 : 1) q6_rows_kernel(const Jobs J) {
     pdl_wait();
     pdl_trigger();
@@ -1313,7 +1313,8 @@ __global__ void __launch_bounds__(kThreads, R > 1 && (NC <= 4 || HOLD) ? 3 : 1) 
     const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
     if (row0 >= b.n) return;
     const int nr = min(R, b.n - row0);
-    const int nsb = b.k / 32;
+    const int width = K ? K : b.k;
+    const int nsb = width / 32;
     float acc[R][NC];
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -1324,16 +1325,16 @@ __global__ void __launch_bounds__(kThreads, R > 1 && (NC <= 4 || HOLD) ? 3 : 1) 
             Sub sr[R];
 #pragma unroll
             for (int r = 0; r < R; ++r)
-                if (r < nr) decode_q6_words(b.w + (size_t) (row0 + r) * b.ld, kb, sr[r]);
+                if (Full || r < nr) decode_q6_words(b.w + (size_t) (row0 + r) * b.ld, kb, sr[r]);
 #pragma unroll
             for (int c = 0; c < NC; ++c)
-                if (c < b.ncol) {
-                    const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
+                if (Full || c < b.ncol) {
+                    const int4* xp = (const int4*) (b.xq + (size_t) c * width + (size_t) kb * 32);
                     const int4 xa = xp[0], xb = xp[1];
                     const float xd = b.xd[(size_t) c * nsb + kb];
 #pragma unroll
                     for (int r = 0; r < R; ++r)
-                        if (r < nr) acc[r][c] = fmaf(xd, sub_dot<kQ6_K>(sr[r], xa, xb), acc[r][c]);
+                        if (Full || r < nr) acc[r][c] = fmaf(xd, sub_dot<kQ6_K>(sr[r], xa, xb), acc[r][c]);
                 }
         }
     } else {
@@ -1342,20 +1343,20 @@ __global__ void __launch_bounds__(kThreads, R > 1 && (NC <= 4 || HOLD) ? 3 : 1) 
             float xd[NC];
 #pragma unroll
             for (int c = 0; c < NC; ++c)
-                if (c < b.ncol) {
-                    const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
+                if (Full || c < b.ncol) {
+                    const int4* xp = (const int4*) (b.xq + (size_t) c * width + (size_t) kb * 32);
                     xa[c] = xp[0];
                     xb[c] = xp[1];
                     xd[c] = b.xd[(size_t) c * nsb + kb];
                 }
 #pragma unroll
             for (int r = 0; r < R; ++r)
-                if (r < nr) {
+                if (Full || r < nr) {
                     Sub s;
                     decode_q6_words(b.w + (size_t) (row0 + r) * b.ld, kb, s);
 #pragma unroll
                     for (int c = 0; c < NC; ++c)
-                        if (c < b.ncol) acc[r][c] = fmaf(xd[c], sub_dot<kQ6_K>(s, xa[c], xb[c]), acc[r][c]);
+                        if (Full || c < b.ncol) acc[r][c] = fmaf(xd[c], sub_dot<kQ6_K>(s, xa[c], xb[c]), acc[r][c]);
                 }
         }
     }
@@ -1363,7 +1364,7 @@ __global__ void __launch_bounds__(kThreads, R > 1 && (NC <= 4 || HOLD) ? 3 : 1) 
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int c = 0; c < NC; ++c)
-            if (r < nr && c < b.ncol) {
+            if (Full || (r < nr && c < b.ncol)) {
                 const float v = warp_sum(acc[r][c]);
                 if (lane == 0) b.y[c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
             }
@@ -1875,6 +1876,28 @@ bool q6_rows_on() {
     static const bool on = !(std::getenv("MAYA_IQ_Q6_ROWS") && std::getenv("MAYA_IQ_Q6_ROWS")[0] == '0');
     return on && (iq::bundle_mask & 1u);
 }
+#if !defined(STRATA_USE_HIP)
+// Only full 2-row warps on the tested TP4 output and draft projections. Keep all
+// padded, odd, mixed and other jobs on the original guarded kernels.
+static bool q6_uniform(const Jobs& jobs, int nj, int n, int nc, dim3 grid, cudaStream_t s) {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_DS4_Q6_UNIFORM");
+        return v && std::atoi(v) == 1;
+    }();
+    if (!on || !(iq::bundle_mask & 4194304u) || (n != 32320 && n != 25600)) return false;
+    for (int i = 0; i < nj; ++i) {
+        const auto& b = jobs.j[i];
+        if (b.k != 5120 || b.n != n || b.ncol != nc) return false;
+    }
+    if (nc == 1) pdl_launch(q6_rows_kernel<1, 2, false, true>, grid, kThreads, 0, s, jobs);
+    else if (nc == 2 && n == 32320) pdl_launch(q6_rows_kernel<2, 2, true, true>, grid, kThreads, 0, s, jobs);
+    else if (nc == 3) pdl_launch(q6_rows_kernel<3, 2, false, true>, grid, kThreads, 0, s, jobs);
+    else if (nc == 5) pdl_launch(q6_rows_kernel<5, 2, false, true, 5120>, grid, kThreads, 0, s, jobs);
+    else if (nc == 6) pdl_launch(q6_rows_kernel<6, 2, true, true>, grid, kThreads, 0, s, jobs);
+    else return false;
+    return true;
+}
+#endif
 template <int T>
 void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
@@ -1884,6 +1907,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
     if constexpr (T == kQ6_K) {
         if (q6_rows_on() && max_c <= 8) {
             const dim3 g2((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
+            if (q6_uniform(J, nj, max_n, max_c, g2, s)) return;
             if (max_c <= 1) {
                 if (max_n >= 8192) pdl_launch(q6_rows_kernel<1, 2>, g2, kThreads, 0, s, J);
                 else pdl_launch(q6_rows_kernel<1, 1>, grid, kThreads, 0, s, J);
