@@ -61,6 +61,38 @@ Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& ta
 }
 
 void unit_tests() {
+    {
+        SuffixDrafter d(3, 64, 1024);
+        int32_t out[4] = {};
+        auto passage = [&](int n) {
+            for (int i = 1; i <= n; ++i) d.append(i);
+        };
+        auto fill = [&](int n, int distractors) {
+            passage(n); d.append(101); d.append(102);
+            for (int i = 0; i < distractors; ++i) {
+                d.append(n - 2); d.append(n - 1); d.append(n); d.append(300 + i);
+            }
+            passage(n);
+        };
+        fill(12, 5);
+        check(d.propose(2, out) == 2 && out[0] == 304 && d.last_match() == 3, "default recent list");
+        d.reset(true); fill(12, 5);
+        check(d.propose(2, out) == 2 && out[0] == 101 && out[1] == 102 && d.last_match() == 12,
+              "older passage after five recent trigrams");
+        check(d.propose(0, out) == 0 && d.last_match() == 0, "no room");
+        d.reset(true); fill(11, 5);
+        check(d.propose(1, out) == 1 && out[0] == 304 && d.last_match() == 3, "short older hits ignored");
+        d.reset(true); fill(12, 64);
+        check(d.propose(1, out) == 1 && out[0] == 363, "history search bounded");
+        d.reset(true); fill(12, 63);
+        check(d.propose(1, out) == 1 && out[0] == 101, "64th match reachable");
+        d.reset(true); passage(12); d.append(111); passage(12); d.append(222); passage(12);
+        check(d.propose(1, out) == 1 && out[0] == 222, "deep ties choose newest");
+        d.reset(true); passage(12);
+        check(d.propose(1, out) == 0, "no stale predecessor");
+        d.reset(); fill(12, 5);
+        check(d.propose(1, out) == 1 && out[0] == 304, "default mode restored on reset");
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};

@@ -23,6 +23,8 @@ public:
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
     void reset();
+    /// Remember older occurrences for long matches within this history only.
+    void reset(bool deep);
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
@@ -46,6 +48,8 @@ private:
     int min_match_, max_match_;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
+    bool deep_ = false;
+    std::vector<uint32_t> previous_;   // previous trigram end, zero if none (first possible end is 2)
     size_t mask_ = 0;
     int last_match_ = 0;
 };

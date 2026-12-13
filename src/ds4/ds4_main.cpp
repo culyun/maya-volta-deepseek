@@ -351,7 +351,11 @@ struct Lookup {
     int trust_req = -1;                                  // the request's lookup_trust key (-1: MAYA_DS4_LOOKUP_TRUST)
     Lookup(int min_match, int max_t, size_t cap) : sfx(min_match, 64, cap), policy(max_t), buf((size_t) max_t) {}
     void start(const std::vector<int32_t>& ctx) {   // a request's history: what the state has consumed
-        sfx.reset();
+        static const bool deep = [] {
+            const char* v = ds4_env("DS4_LOOKUP_DEEP");
+            return v && std::atoi(v) == 1;
+        }();
+        sfx.reset(deep && (strata::ds4::gguf::iq::bundle_mask & 524288u));
         sfx.append(ctx.data(), ctx.size());
     }
 };

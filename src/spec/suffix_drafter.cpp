@@ -24,7 +24,12 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
     hist_.reserve(capacity_tokens);
 }
 
-void SuffixDrafter::reset() {
+void SuffixDrafter::reset() { reset(false); }
+
+void SuffixDrafter::reset(bool deep) {
+    deep_ = deep;
+    previous_.clear();
+    if (deep_) previous_.reserve(hist_.capacity());
     hist_.clear();
     std::fill(table_.begin(), table_.end(), Slot{});
     last_match_ = 0;
@@ -51,10 +56,12 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         hist_.push_back(tokens[i]);
+        if (deep_) previous_.push_back(0);
         const size_t end = hist_.size() - 1;
         if (end < 2) continue;
         Slot* s = find_slot(key_at(end), true);
         if (s == nullptr) continue;
+        if (deep_ && s->n) previous_[end] = s->pos[0];
         for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
         s->pos[0] = (uint32_t) end;
         if (s->n < WAYS) ++s->n;
@@ -76,6 +83,26 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
         int len = 0;
         while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
         if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+    }
+    // Common trigrams (indentation, punctuation) evict whole passages from the short list.
+    // Follow the same history backwards, requiring a strictly better match of at least 12.
+    if (deep_ && s->n == WAYS && best_len < max_match_ && max_match_ >= 12) {
+        size_t p = s->pos[WAYS - 1];
+        for (int remaining = 64 - (WAYS - 1); remaining && p; --remaining) {
+            const size_t next = previous_[p];
+            if (!next || next >= p) break;
+            p = next;
+            const size_t check = (size_t) std::max(11, best_len);
+            if (p < check) break;
+            if (hist_[p - check] != hist_[cur - check]) continue;
+            int len = 0;
+            while (len < max_match_ && (size_t) len <= p && hist_[p - len] == hist_[cur - len]) ++len;
+            if (len >= 12 && len > best_len) {
+                best_len = len;
+                best_end = p;
+                if (len == max_match_) break;
+            }
+        }
     }
     if (best_len < min_match_) return 0;
     last_match_ = best_len;
