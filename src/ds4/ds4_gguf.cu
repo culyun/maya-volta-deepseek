@@ -6,6 +6,7 @@
 #include "ds4_numerics.cuh"
 #include "ds4_par_exp.h"   // (DS4_LANE_PARITY: the CPU lane's MXFP4 rows reproduce this SwiGLU bit for bit)
 
+#include <type_traits>
 #include <cuda_fp16.h>
 #if !defined(STRATA_USE_HIP)
 #include <mma.h>
@@ -473,9 +474,34 @@ __device__ __forceinline__ float q8_words_g(const uint8_t* __restrict__ p, int* 
     return __half2float(__ushort_as_half((uint16_t) (p[0] | p[1] << 8)));
 }
 
+// A full 32-block Q8_0 chunk occupies 68 uint4s. The 1280-wide tail has eight
+// blocks (17 uint4s). q8_uniform checks the base, stride and shape of every job.
+struct Q8Fetch16 {
+    uint4 data[3];
+    int n;
+    __device__ __forceinline__ void load(const uint8_t* row, int b0, int nbk) {
+        const auto* src = (const uint4*) (row + (size_t) b0 * kQ8Bytes);
+        n = nbk * kQ8Bytes / 16;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int i = (threadIdx.x & 31) + 32 * j;
+            if (i < n) data[j] = src[i];
+        }
+    }
+    __device__ __forceinline__ void store(uint32_t* st) const {
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int i = (threadIdx.x & 31) + 32 * j;
+            if (i < n) ((uint4*) st)[i] = data[j];
+        }
+        __syncwarp();
+    }
+};
+
 // grid (max rows / 8, jobs): a Q8_0 matrix's rows against the jobs' int8 activations (q8_quant's: activation c of job
 // j at xq + c k, its scales at xd + c k / 32) - a warp a row, a lane a block a step, the blocks staged (ST) or read
-template <int NC, bool ST, bool Full = false>
+template <int NC, bool ST, bool Full = false, bool Vector = false, int K = 0, int U = 1>
 __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
     pdl_wait();
     pdl_trigger();
@@ -484,12 +510,13 @@ __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
     const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= b.n) return;
     const uint8_t* w = (const uint8_t*) b.w + (size_t) row * b.ld;
-    const int nb = b.k / 32;
+    const int k = K ? K : b.k, nb = k / 32;
     float acc[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
-    Fetch<kQ8Bytes> F;
+    std::conditional_t<Vector, Q8Fetch16, Fetch<kQ8Bytes>> F;
     if (ST) F.load(w, 0, min(32, nb));
+#pragma unroll U
     for (int b0 = 0; b0 < nb; b0 += 32) {
         const int nbk = min(32, nb - b0), kb = b0 + lane;
         if (ST) {
@@ -502,7 +529,7 @@ __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (Full || c < b.ncol) {
-                const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
+                const int4* xp = (const int4*) (b.xq + (size_t) c * k + (size_t) kb * 32);
                 const int4 xa = xp[0], xb = xp[1];
                 int sum = __dp4a(v[0], xa.x, 0);
                 sum = __dp4a(v[1], xa.y, sum);
@@ -1798,14 +1825,37 @@ static bool q8_uniform(const BfJobs& jobs, int nj, int max_n, int nc, cudaStream
         const char* v = std::getenv("MAYA_DS4_Q8_UNIFORM");
         return v && std::atoi(v) == 1;
     }();
-    if (!on || !(iq::bundle_mask & 131072u) || nc > 6) return false;
+    if (!on || !(iq::bundle_mask & 131072u) || nc > 6 || nj <= 0) return false;
+    static const bool vec = [] {
+        const char* v = std::getenv("MAYA_DS4_Q8_VECTOR");
+        return v && std::atoi(v) == 1;
+    }();
+    const int k = jobs.j[0].k;
+    bool aligned = vec && (iq::bundle_mask & (1u << 25)) && (k == 1280 || k == 5120);
     for (int i = 0; i < nj; ++i) {
         const auto& job = jobs.j[i];
         if (job.ncol != nc) return false;
-        if (nc == 5 && job.k != 1280) return false;
+        if (job.k != k || (job.ld & 15) || ((uintptr_t) job.w & 15u)) aligned = false;
         if (nc == 6 && job.k != 1280 && job.k != 5120) return false;
     }
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
+    if (aligned) {
+        switch (nc) {
+#define Q8_VEC(N, K, U) pdl_launch(q8_mv_kernel<N, true, true, true, K, U>, grid, kThreads, 0, stream, jobs)
+#define Q8_WIDTH(N, K, U) case N: if (k == 1280) { Q8_VEC(N, 1280, 2); } else { Q8_VEC(N, K, U); } return true
+            Q8_WIDTH(1, 0, 2);
+            Q8_WIDTH(2, 0, 2);
+            Q8_WIDTH(3, 0, 2);
+            Q8_WIDTH(4, 0, 2);
+            Q8_WIDTH(5, 5120, 5);
+            Q8_WIDTH(6, 5120, 5);
+#undef Q8_WIDTH
+#undef Q8_VEC
+        }
+    }
+    if (nc == 5)
+        for (int i = 0; i < nj; ++i)
+            if (jobs.j[i].k != 1280) return false;
     switch (nc) {
 #define Q8_FULL(N) case N: pdl_launch(q8_mv_kernel<N, true, true>, grid, kThreads, 0, stream, jobs); return true
         Q8_FULL(1);
