@@ -604,8 +604,18 @@ constexpr int kAr2Blocks = 64;
 constexpr int kAr2Piece = 8192;   // (float4s a piece: 128 KB of F32 rows, 64 KB on an FP16 wire)
 /// *pairs[2i] = pairs[2i + 1] for i < n (pairs: host-mapped or device memory): table entries set in one launch
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s);
+// v1.2.16 DS4_AR_POST arguments. All four members must agree on whether to fuse.
+struct HcPost {
+    const float* res = nullptr;
+    const float* post = nullptr;
+    const float* comb = nullptr;
+    int dim = 0, hc = 0;
+    float* out = nullptr;
+};
 /// A group of two with pflags (DS4_AR2): ar2_kernel, the put and the sums in one pipelined launch
-void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s);
+/// Returns true only when the reduction also wrote hp->out, leaving x as scratch.
+bool allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
+               const HcPost* hp = nullptr);
 #if defined(STRATA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
 constexpr int kPeerArBlocks = 64, kPeerArFlagStride = 32;
 // Optional diagnostic written only by the first block to set the timeout bit.

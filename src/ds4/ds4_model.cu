@@ -22994,10 +22994,19 @@ struct Model::Impl {
             if (!mv_n(d, j, OG, err)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
-        if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
-        if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-        ablate(d, d.ao, T, wp, s);
-        hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
+        // The exchange layout must agree on every member. The side stream and ablation
+        // still require the materialized sum. These tests are common to the whole group.
+        auto reduce_post = [&](float* y, const float* post, const float* comb) -> bool {
+            const HcPost hp{d.h, post, comb, D, H, d.h2};
+            const bool can_post = nm == 4 && !hs && abl_on.empty();
+            if (nm > 1 && allreduce(y, T * D, ag, mi, ++d.ar_seq, d.xcnt, s, can_post ? &hp : nullptr))
+                return true;
+            if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
+            ablate(d, y, T, wp, s);
+            hc_post(y, d.h, post, comb, D, H, T, d.h2, s);
+            return true;
+        };
+        if (!reduce_post(d.ao, d.a_post, d.a_comb)) return false;
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         prof_mark(d, 1);
@@ -23217,10 +23226,7 @@ struct Model::Impl {
             }
             if (mi == 0) st.experts += (int64_t) T * l.k_exp;
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
-            if (nm > 1) allreduce(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
-            if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-            ablate(d, d.moe_out, T, wp, s);
-            hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            if (!reduce_post(d.moe_out, d.f_post, d.f_comb)) return false;
             std::swap(d.h, d.h2);
             if (acc_dump != nullptr) {
                 std::vector<float> av((size_t) T * (size_t) D);

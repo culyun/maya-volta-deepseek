@@ -4045,6 +4045,78 @@ __global__ void __launch_bounds__(kThreads) ar_one16_kernel(float* x, int n4, fl
     }
 }
 
+#if !defined(STRATA_USE_HIP)
+// Adapted from v1.2.16 DS4_AR_POST. Preserve the separate kernel's rounded first product,
+// then four FMAs in residual order. Valid only for hc == 4 and float4-aligned rows.
+__device__ __forceinline__ void hc_post4(const float4 v, int t, int e0, const HcPost& hp) {
+    const float* rr = hp.res + (size_t) t * hp.hc * hp.dim + e0;
+    float* oo = hp.out + (size_t) t * hp.hc * hp.dim + e0;
+    const float* pp = hp.post + (size_t) t * 8;
+    const float* cc = hp.comb + (size_t) t * 64;
+            float4 r[4];
+    #pragma unroll
+            for (int j = 0; j < 4; ++j) r[j] = *(const float4*) (rr + (size_t) j * hp.dim);
+    #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const float pk = pp[kk];
+                float4 a = make_float4(__fmul_rn(pk, v.x), __fmul_rn(pk, v.y), __fmul_rn(pk, v.z), __fmul_rn(pk, v.w));
+    #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float c = cc[j * 4 + kk];
+                    a.x = __fmaf_rn(c, r[j].x, a.x);
+                    a.y = __fmaf_rn(c, r[j].y, a.y);
+                    a.z = __fmaf_rn(c, r[j].z, a.z);
+                    a.w = __fmaf_rn(c, r[j].w, a.w);
+                }
+                *(float4*) (oo + (size_t) kk * hp.dim) = a;
+            }
+}
+
+// TP4, 5120 floats per row. Each of five blocks exchanges the same 256 float4s of each row.
+// The system fence, flags, slot rotation and rank order are those of ar_one16_kernel.
+template <int Rows>
+__global__ void __launch_bounds__(kThreads) ar4_post_kernel(float* x, float* rows, size_t stride, unsigned* bflags,
+                                                            int mi, int slot, int slots, unsigned seq, HcPost hp) {
+    pdl_wait();
+    const int q0 = blockIdx.x * 256 + threadIdx.x;
+    constexpr int step = 1280;
+    auto row = [&](int m) { return (uint2*) (rows + ((size_t) m * slots + slot) * stride); };
+    auto flag = [&](int m) { return bflags + (((size_t) m * slots + slot) * kArBlocks + blockIdx.x) * 8; };
+    const float4* x4 = (const float4*) x;
+    uint2 local[Rows];
+#pragma unroll
+    for (int j = 0; j < Rows; ++j) {
+        const int q = q0 + step * j;
+        local[j] = to_h4(sat4(x4[q]));
+        row(mi)[q] = local[j];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*) flag(mi) = seq;
+    if (threadIdx.x < 4 && (int) threadIdx.x != mi) wait_at_least(flag(threadIdx.x), seq);
+    __syncthreads();
+    uint2 u[4][Rows];
+#pragma unroll
+    for (int m = 0; m < 4; ++m)
+#pragma unroll
+        for (int j = 0; j < Rows; ++j) u[m][j] = m == mi ? local[j] : ld_fresh(row(m) + q0 + step * j);
+#pragma unroll
+    for (int j = 0; j < Rows; ++j) {
+        float4 v = from_h4(u[0][j]);
+#pragma unroll
+        for (int m = 1; m < 4; ++m) {
+            const float4 p = from_h4(u[m][j]);
+            v.x = __fadd_rn(v.x, p.x);
+            v.y = __fadd_rn(v.y, p.y);
+            v.z = __fadd_rn(v.z, p.z);
+            v.w = __fadd_rn(v.w, p.w);
+        }
+        const float4 r = from_h4(to_h4(sat4(v)));
+        hc_post4(r, j, q0 * 4, hp);
+    }
+}
+#endif
+
 // allreduce_dma's pieces: this member's partial as FP16 (ar_rs16's rounding), its slice's sum from the members' FP16
 // partials in member order, and the other slices' sums back to F32
 __global__ void ar_to16_kernel(const float4* __restrict__ x, int n4, uint2* __restrict__ h) {
@@ -5806,7 +5878,8 @@ static void ar_trace_dump(const char* where) {
 }
 #endif
 
-void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
+bool allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
+               const HcPost* hp) {
 #ifdef AR_TRACE
     { int cur = -1; cudaGetDevice(&cur); ar_trace_bind(cur);
       static int tick = 0;
@@ -5820,7 +5893,7 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
             ar2_kernel<true><<<blocks, kThreads, 0, s>>>(x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq);
         else
             ar2_kernel<false><<<blocks, kThreads, 0, s>>>(x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq);
-        return;
+        return false;
     }
     if (a.nm > 2 && a.sums != nullptr && a.bflags != nullptr) {   // (the reduce-scatter: ar_rs_kernel)
         static const bool f16 = [] {
@@ -5852,15 +5925,34 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
         const bool five = ar5_rows && ar_one > 0 && (gguf::iq::bundle_mask & 262144u) &&
                           a.nm == 4 && a.slots >= 4 && n >= 2 * 5120 && n <= ar5_rows * 5120 && n % 5120 == 0;
         if (f16 && (n <= ar_one || five) && a.nm <= 4 && a.slots >= 2 && (gguf::iq::bundle_mask & 2048u)) {
+#if !defined(STRATA_USE_HIP)
+            static const bool post = [] {
+                const char* v = std::getenv("MAYA_DS4_TP4_POST");
+                return v && std::atoi(v) == 1;
+            }();
+            if (post && hp && (gguf::iq::bundle_mask & (1u << 24)) && hp->dim == 5120 && hp->hc == 4 &&
+                a.nm == 4 && a.slots >= 4 && blocks >= 5 && (n == 5120 || five)) {
+                switch (n / 5120) {
+#define AR4_POST(R) case R: pdl_launch(ar4_post_kernel<R>, 5, kThreads, 0, s, x, a.data, a.stride, a.bflags, mi, slot, a.slots, seq, *hp); return true
+                    AR4_POST(1);
+                    AR4_POST(2);
+                    AR4_POST(3);
+                    AR4_POST(4);
+                    AR4_POST(5);
+                    AR4_POST(6);
+#undef AR4_POST
+                }
+            }
+#endif
             pdl_launch(ar_one16_kernel, five ? std::min(blocks, 5) : blocks, kThreads, 0, s,
                        x, n4, a.data, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
-            return;
+            return false;
         }
         if (f16)
             pdl_launch(ar_rs16_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
         else
             pdl_launch(ar_rs_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
-        return;
+        return false;
     }
     Xfer xp;
     xp.n = 1;
@@ -5871,6 +5963,7 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
     const int n4 = n / 4;
     const int blocks = std::max(1, std::min(64, cdiv(n4, kThreads)));
     pdl_launch(ar_sum_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.flags, a.nm, mi, slot, a.slots, seq);
+    return false;
 }
 
 #if defined(STRATA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
