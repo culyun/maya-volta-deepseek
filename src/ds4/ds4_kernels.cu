@@ -2120,7 +2120,7 @@ constexpr int kAttTile = 64;
 // without sel, a warp's rows of a tile loaded kPre at a time before their dots (0: as the BF16 kernel); the
 // arithmetic the same.  kFin (DS4_FIN_FOLD): the block then applies finish_kernel<false>'s code to its own output
 // vector (fin)
-template <bool kContig, int kPre = 0, bool kFin = false>
+template <bool kContig, int kPre = 0, bool kFin = false, bool kReg = false>
 __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __restrict__ q,
                                                                const uint16_t* __restrict__ win,
                                                                const uint16_t* __restrict__ ckv,
@@ -2145,10 +2145,19 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
     const uint16_t* wbase = win + (size_t) w0 * d;
     const int* sl = sel + (size_t) t * sel_stride;
     __shared__ float qs[512];
+    float qt[16];
     __shared__ float sc[kAttTile];
     __shared__ const uint16_t* rows[kAttTile];
     __shared__ float m_run_s, tile_scale_s, den_s;
-    for (int i = threadIdx.x; i < d; i += blockDim.x) qs[i] = q[((size_t) t * heads + h) * d + i];
+    // Small SM70 decode grids reuse these 16 query values for every score tile.
+    const float* query = q + ((size_t) t * heads + h) * d;
+    if constexpr (kReg) {
+        static_assert(kContig && kPre > 0);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) qt[i] = query[(threadIdx.x & 31) * 16 + i];
+    } else {
+        for (int i = threadIdx.x; i < d; i += blockDim.x) qs[i] = query[i];
+    }
     if (threadIdx.x == 0) {
         m_run_s = -1e30f;
         den_s = 0.0f;
@@ -2185,9 +2194,9 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
                         const uint16_t* pb = (const uint16_t*) &rb[k];
                         float s = 0.0f;
 #pragma unroll
-                        for (int x = 0; x < 8; ++x) s += qs[lane * 16 + x] * bf16f(pa[x]);
+                        for (int x = 0; x < 8; ++x) s += (kReg ? qt[x] : qs[lane * 16 + x]) * bf16f(pa[x]);
 #pragma unroll
-                        for (int x = 0; x < 8; ++x) s += qs[lane * 16 + 8 + x] * bf16f(pb[x]);
+                        for (int x = 0; x < 8; ++x) s += (kReg ? qt[8 + x] : qs[lane * 16 + 8 + x]) * bf16f(pb[x]);
                         s = warp_sum(s);
                         if (lane == 0) sc[jj] = s * scale;
                     }
@@ -5344,7 +5353,15 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         pdl_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel, sel_stride, a,
                    scr->cap, scr->rows);
 #if !defined(STRATA_USE_HIP)
-        if (T == 1)   // (V100: preload four rows to reduce register pressure while retaining row reuse)
+        static const bool reg = [] {
+            const char* v = std::getenv("MAYA_DS4_ATTN_REG");
+            return v && std::atoi(v) == 1;
+        }();
+        if (reg && (gguf::iq::bundle_mask & 2097152u) && heads == 16 && T >= 1 && T <= 6 &&
+            !a.gen && (T == 1 || fin == nullptr))
+            pdl_launch(sparse_attn_kernel<true, 4, false, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
+                       scr->cap, a, sink, heads, d, scale, out, Finish());
+        else if (T == 1)   // (V100: preload four rows to reduce register pressure while retaining row reuse)
             pdl_launch(sparse_attn_kernel<true, 4>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
                        heads, d, scale, out, Finish());
         else
