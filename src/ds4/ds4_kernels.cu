@@ -5770,8 +5770,17 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
             const char* v = std::getenv("MAYA_DS4_AR_ONE");
             return v != nullptr ? std::atoi(v) : 2 * 5120;
         }();
-        if (f16 && n <= ar_one && a.nm <= 4 && a.slots >= 2 && (gguf::iq::bundle_mask & 2048u)) {
-            pdl_launch(ar_one16_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
+        // TP4 on V100S: five CTAs each move an integral 256 float4s per row. Keep the
+        // multi-slot exchange, ordering, and F16 wire exactly as on the one-row path.
+        static const int ar5_rows = [] {
+            const char* v = std::getenv("MAYA_DS4_AR5_ROWS");
+            return v ? std::clamp(std::atoi(v), 0, 6) : 0;
+        }();
+        const bool five = ar5_rows && ar_one > 0 && (gguf::iq::bundle_mask & 262144u) &&
+                          a.nm == 4 && a.slots >= 4 && n >= 2 * 5120 && n <= ar5_rows * 5120 && n % 5120 == 0;
+        if (f16 && (n <= ar_one || five) && a.nm <= 4 && a.slots >= 2 && (gguf::iq::bundle_mask & 2048u)) {
+            pdl_launch(ar_one16_kernel, five ? std::min(blocks, 5) : blocks, kThreads, 0, s,
+                       x, n4, a.data, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
             return;
         }
         if (f16)
