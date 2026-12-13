@@ -6089,7 +6089,7 @@ struct Model::Impl {
     bool stream_direct(const Layer& l, int e) const {
         return cp_dma && l.lay.fmt == gg::kFmtMXFP4 && !l.ram.empty() && l.ram[(size_t) e] >= 0;
     }
-    bool stage_needed(const Layer& l, int e) const { return !stream_direct(l, e) || l.nm > 1; }
+    bool stage_needed(const Layer& l, int e) const { return !stream_direct(l, e) || (l.nm > 1 && !down_zc_ok(l)); }
     // (DS4_FLOW_HELPER, an EXL3 pack in place) expert e of l in the helper's pool: its blob there - the VRAM slots'
     // layout, the bytes its file region repacks to - which the prompt's copy is staged out of instead of the files
     // (the helper's static pool: never rewritten while it holds e).  nullptr: from the files, as before
@@ -6140,6 +6140,36 @@ struct Model::Impl {
                              "the model's files\n", l.il, e, mi);
         return false;
     }
+    // (DS4_DOWN_ZC) once a device: the kernel's gather of one expert against the readers' (mx_down_member), bit for bit
+    // - a difference (or an error) turns it off for the process and fails this copy
+    mutable std::mutex down_zc_mu;
+    mutable std::vector<int> down_zc_checked;
+    bool down_zc_check(const Layer& l, int e, int mi, const uint8_t* src, size_t dr, size_t d0, size_t dh,
+                       cudaStream_t cs) const {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        {
+            std::lock_guard<std::mutex> lk(down_zc_mu);
+            if (std::find(down_zc_checked.begin(), down_zc_checked.end(), dev) != down_zc_checked.end()) return true;
+            down_zc_checked.push_back(dev);
+        }
+        const size_t n = (size_t) g.dim * dh;
+        std::vector<uint8_t> want(n), got(n, 0);
+        mx_down_member(l, e, mi, want.data());
+        uint8_t* buf = nullptr;
+        bool ok = cudaMalloc(&buf, n) == cudaSuccess;
+        ok = ok && cudaStreamSynchronize(cs) == cudaSuccess && gather_cols_zc(src, dr, d0, dh, g.dim, buf, down_zc_env(), cs) &&
+             cudaStreamSynchronize(cs) == cudaSuccess && cudaMemcpy(got.data(), buf, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+        if (buf != nullptr) cudaFree(buf);
+        ok = ok && std::memcmp(want.data(), got.data(), n) == 0;
+        if (!ok) {
+            cudaGetLastError();
+            down_zc_bad.store(1);
+        }
+        std::fprintf(stderr, "ds4: CUDA%d DS4_DOWN_ZC check (layer %d expert %d member %d, %zu bytes): %s\n", dev, l.il, e,
+                     mi, n, ok ? "the readers' bytes, bit for bit" : "DIFFERS or failed - off");
+        return ok;
+    }
     bool copy_streamed(const Layer& l, int mi, int e, const uint8_t* si, uint8_t* dst, cudaStream_t cs,
                        std::string& err, bool pooled = false) {
         auto cp = [&](uint8_t* to, const uint8_t* from, size_t n) {
@@ -6151,7 +6181,7 @@ struct Model::Impl {
             if (!ok) err = "streaming layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
             return ok;
         }
-        if (stream_direct(l, e) && (l.nm == 1 || si != nullptr)) {
+        if (stream_direct(l, e) && (l.nm == 1 || si != nullptr || down_zc_ok(l))) {
             const int s = l.ram[(size_t) e];
             if (l.nm == 1) {
                 for (int r = 0; r < 3; ++r) {
@@ -6172,8 +6202,16 @@ struct Model::Impl {
                                     mx_part_ptr(l, e, r, X) + (size_t) (a - X * nr) * gr, (size_t) (b - a) * gr);
                     }
                 }
-                ok = ok && cp(dst + x.hlay.trellis[2], si,
-                              (size_t) g.dim * gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn));
+                const int t2 = gg::expert_type(l.lay, 2);
+                const size_t dh = gg::type_row_bytes(t2, x.ffn);
+                if (si != nullptr)
+                    ok = ok && cp(dst + x.hlay.trellis[2], si, (size_t) g.dim * dh);
+                else if (ok) {   // (DS4_DOWN_ZC: the member's columns of every row, read in place by the copy stream)
+                    const uint8_t* src = mx_part_ptr(l, e, 2, 0);
+                    const size_t dr = gg::type_row_bytes(t2, g.ff), d0 = gg::type_row_bytes(t2, x.ff0);
+                    ok = down_zc_check(l, e, mi, src, dr, d0, dh, cs) &&
+                         gather_cols_zc(src, dr, d0, dh, g.dim, dst + x.hlay.trellis[2], down_zc_env(), cs);
+                }
             }
         } else if (l.lay.fmt == gg::kFmtMXFP4 && l.nm > 1 && si != nullptr)
             ok = cp(dst, si, unit(member(l, mi)));
@@ -9218,6 +9256,30 @@ struct Model::Impl {
     // tp 8 (orcarouter's Mix-256G), the 72 readers ~33 GB/s together, the prompt's limit (nsys: each member's thread
     // staging ~20 of 38 s).  All or none (DS4_COPY_PIN=0: none - the staging, as before); zc_pin's chunks count
     bool cp_dma = false;
+    // DS4_DOWN_ZC=<blocks> (off by default): a prompt chunk's streamed expert (pinned in RAM, cp_dma) on a tensor-parallel
+    // member - its down columns gathered on the copy stream by a kernel reading the pinned copy in place (blocks of 4
+    // warps), not by the readers into staging and copied from there: the staging reads ran on the device's thread
+    // after each layer's routing, before any copy (TP4 V100S, 24 vCPUs: ~9-12 ms a layer, the devices idle)
+    static int down_zc_env() {
+        static const int v = [] { const char* e = ds4_env("DS4_DOWN_ZC"); return e != nullptr ? std::max(0, std::atoi(e)) : 0; }();
+        return v;
+    }
+    mutable std::atomic<int> down_zc_ctl{-1};   // (DS4_SKIP_CTL's third byte, tests: '0' off, '1' on for the run)
+    mutable std::atomic<int> down_zc_bad{0};    // (its check failed on a device: off from then on)
+    bool down_zc_ok(const Layer& l) const {
+        const int c = down_zc_ctl.load(std::memory_order_relaxed);
+        if (down_zc_env() <= 0 || c == 0 || down_zc_bad.load(std::memory_order_relaxed) || NH != 1 || l.nm < 2 ||
+            !zc_host_ptr_cached())
+            return false;
+        const int t2 = gg::expert_type(l.lay, 2);
+        for (int m = 0; m < l.nm; ++m)
+            if (gg::type_row_bytes(t2, member(l, m).ffn) + 16 > 4096) return false;
+        return true;
+    }
+    bool zc_host_ptr_cached() const {
+        static const bool v = zc_host_ptr();
+        return v;
+    }
     void cp_pin() {
         if (!copy_mode || chunk <= 0 || ram_chunks.empty()) return;
         if (const char* v = std::getenv("DS4_COPY_PIN"); v != nullptr && std::atoi(v) == 0) return;
@@ -9225,7 +9287,8 @@ struct Model::Impl {
         const size_t nc = ram_chunks.size();
         zc_chunk.resize(nc, 0);
         std::vector<char> mine(nc, 0);   // (1: this call pinned it, 2: it failed)
-        const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable);
+        // (DS4_DOWN_ZC: mapped too - the copy stream's kernels read a member's down columns in place)
+        const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable | (down_zc_env() > 0 ? cudaHostRegisterMapped : 0u));
         std::atomic<size_t> next{0};
         std::vector<std::thread> th;
         for (int t = 0; t < 8; ++t)   // (pinning is the kernel's walk of the pages, ~0.6 GB/s a thread)
@@ -19614,6 +19677,8 @@ struct Model::Impl {
             if (FILE* f = std::fopen(ctl, "rb")) {
                 if (std::fgetc(f) == '0') sur = 0;
                 S.copy_first = std::fgetc(f) == '0';
+                const int z = std::fgetc(f);
+                if (z == '0' || z == '1') down_zc_ctl.store(z - '0');
                 std::fclose(f);
             }
         if (sur == INT_MIN) {   // (DS4_SKIP_UNPICKED=alt: a run without, the next with)

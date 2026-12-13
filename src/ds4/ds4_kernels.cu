@@ -3301,6 +3301,28 @@ __global__ void gather_cols_kernel(const uint8_t* __restrict__ src, size_t pitch
         out[r * width + i] = src[r * pitch + col0 + i];
 }
 
+// (DS4_DOWN_ZC) gather_cols out of mapped pinned host memory: a warp a row, the row's bytes read over PCIe in aligned
+// 16-byte loads into shared memory (whole 128-byte requests, not a byte at a time), then written out - on the copy
+// stream, in place of the readers' gather into staging and its copy; the same bytes
+constexpr int kZcWarps = 4, kZcRowMax = 4096;
+__global__ void __launch_bounds__(kZcWarps * 32) gather_cols_zc_kernel(const uint8_t* __restrict__ src, size_t pitch,
+                                                                       size_t col0, size_t width, int rows,
+                                                                       uint8_t* __restrict__ out) {
+    __shared__ __align__(16) uint8_t buf[kZcWarps][kZcRowMax + 32];
+    const int w = threadIdx.x / 32, lane = threadIdx.x % 32;
+    for (int r = blockIdx.x * kZcWarps + w; r < rows; r += gridDim.x * kZcWarps) {
+        const uintptr_t s = (uintptr_t) (src + (size_t) r * pitch + col0), a = s & ~(uintptr_t) 15;
+        const int off = (int) (s - a), nv = (off + (int) width + 15) / 16;
+        uint4* b = reinterpret_cast<uint4*>(buf[w]);
+        const uint4* g = reinterpret_cast<const uint4*>(a);
+        for (int i = lane; i < nv; i += 32) b[i] = g[i];
+        __syncwarp();
+        uint8_t* o = out + (size_t) r * width;
+        for (int i = lane; i < (int) width; i += 32) o[i] = buf[w][off + i];
+        __syncwarp();
+    }
+}
+
 __global__ void combine_kernel(const float* __restrict__ ed, const float* __restrict__ cpu,
                                const float* __restrict__ sh, Combine cm, int dim, float* __restrict__ out) {
     pdl_wait();
@@ -5613,6 +5635,14 @@ void gather_cols(const uint8_t* src, size_t pitch, size_t col0, size_t width, in
     if (rows <= 0 || width == 0) return;
     const unsigned bx = (unsigned) std::min(4, cdiv((int) width, kThreads));
     pdl_launch(gather_cols_kernel, dim3(bx, (unsigned) rows), kThreads, 0, s, src, pitch, col0, width, out);
+}
+
+bool gather_cols_zc(const uint8_t* src, size_t pitch, size_t col0, size_t width, int rows, uint8_t* out, int blocks,
+                    cudaStream_t s) {
+    if (rows <= 0 || width == 0) return true;
+    if (width + 16 > (size_t) kZcRowMax) return false;
+    gather_cols_zc_kernel<<<std::max(1, blocks), kZcWarps * 32, 0, s>>>(src, pitch, col0, width, rows, out);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 void combine(const float* ed, const float* cpu, const float* sh, const Combine& c, int T, int dim, float* out,
