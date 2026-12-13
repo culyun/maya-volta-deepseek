@@ -4845,12 +4845,17 @@ void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int
     gemv_f32_t(W, x, n, k, T, y, ldy, s);
 }
 void gemv_f32(GateW W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
+    if (W.f && !(gguf::iq::bundle_mask & (1u << 26))) W.h = nullptr;
     if (W.h != nullptr) gemv_f32_t(W.h, x, n, k, T, y, ldy, s);
     else gemv_f32_t(W.f, x, n, k, T, y, ldy, s);
 }
 bool gemv_f32_pair(GateW W0, int n0, float* y0, GateW W1, int n1, float* y1, const float* x, int k, cudaStream_t s,
                    int T, int ldy, float* xdst, size_t xpitch, bool* x_copied) {
     if (x_copied != nullptr) *x_copied = false;
+    if (!(gguf::iq::bundle_mask & (1u << 26))) {
+        if (W0.f) W0.h = nullptr;
+        if (W1.f) W1.h = nullptr;
+    }
     if ((W0.h != nullptr) == (W1.h != nullptr))
         return W0.h != nullptr ? gemv_f32_pair_t(W0.h, n0, y0, W1.h, n1, y1, x, k, s, T, ldy, xdst, xpitch, x_copied)
                                : gemv_f32_pair_t(W0.f, n0, y0, W1.f, n1, y1, x, k, s, T, ldy, xdst, xpitch, x_copied);

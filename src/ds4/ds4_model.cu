@@ -50,6 +50,7 @@
 #include "ds4_ram_slice.hpp"
 #include "ds4_store.hpp"
 #include "ds4_undo_log.hpp"
+#include "ds4_router_exact.hpp"
 #include "ds4_vision.cuh"
 #include "strata/kernels/cpu/exl3_cpu.hpp"
 #include "strata/kernels/exl3.hpp"
@@ -3179,6 +3180,39 @@ struct Model::Impl {
         static const bool keep_f32 = ds4_env("DS4_ROUTER_BF16") != nullptr ? std::atoi(ds4_env("DS4_ROUTER_BF16")) == 0
                                                                             : !kBf16Default;
         const Tensor* t = pk.get(name);
+        // The F32 gate tensors in some GGUF packs contain widened BF16 values.
+        // Use the existing BF16 kernel only after verifying the entire tensor.
+        static const int exact = [] {
+            const char* v = std::getenv("MAYA_DS4_ROUTER_EXACT");
+            return v ? std::atoi(v) : 0;
+        }();
+        if ((exact == 1 || exact == 2) && t && t->dtype == "F32") {
+            if (t->bytes % 4 || t->bytes / 4 != want) {
+                err = name + ": wrong F32 router size";
+                return false;
+            }
+            std::vector<uint32_t> raw(want);
+            if (!pk.read(*t, raw.data())) {
+                err = name + ": read failed";
+                return false;
+            }
+            std::vector<uint16_t> packed(want);
+            if (pack_router_exact(raw.data(), packed.data(), want)) {
+                uint16_t* p = nullptr;
+                if (!dalloc(d, p, want, err, acct)) return false;
+                CK(cudaSetDevice(d.id));
+                CK(cudaMemcpy(p, packed.data(), want * 2, cudaMemcpyHostToDevice));
+                g.h = p;
+                if (exact == 1) return true;
+            }
+            // Original bits for an incompatible matrix or for the private A/B instrument.
+            float* p = nullptr;
+            if (!dalloc(d, p, want, err, acct)) return false;
+            CK(cudaSetDevice(d.id));
+            CK(cudaMemcpy(p, raw.data(), t->bytes, cudaMemcpyHostToDevice));
+            g.f = p;
+            return true;
+        }
         if (keep_f32 || t == nullptr || t->dtype != "BF16") {
             float* p = nullptr;
             if (!f32(d, name, p, err, acct, want)) return false;
