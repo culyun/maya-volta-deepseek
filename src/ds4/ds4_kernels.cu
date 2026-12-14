@@ -1804,6 +1804,10 @@ __device__ __forceinline__ uint32_t ord_key(float f) {
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
+#if !defined(STRATA_USE_HIP)
+#include "ds4_radix.cuh"
+#endif
+
 // a block's selection over a sequence of n keys (key(i)): the k-th largest by four 8-bit radix passes, then everything
 // above it and the first of its ties - placed by a block-wide scan in sequence order (not by atomics: the same rows, in
 // the same order, run after run - the sparse attention sums them in that order).  emit(slot, i) takes pick i to its
@@ -5153,6 +5157,15 @@ void topk(const float* vals, long long stride, int T, const Rows& r, const int* 
             }
             nmax = std::max(nmax, n), kmax = std::max(kmax, k);
         }
+#if !defined(STRATA_USE_HIP)
+        static const bool radix = [] {
+            const char* v = std::getenv("MAYA_DS4_TOPK_RADIX");
+            return v && std::atoi(v) == 1;
+        }();
+        if (radix && (gguf::iq::bundle_mask & (1u << 30)) &&
+            try_radix(vals, stride, T, r, cand, cand_stride, blk, out, out_stride, s, *sc, nmax))
+            return;
+#endif
         if (nmax >= kTopkSegMin && kmax <= sc->K) {
             const int P = std::min(sc->P, std::max(2, (nmax + kTopkSeg - 1) / kTopkSeg));
             pdl_launch(topk_seg_kernel, dim3(P, T), 1024, 0, s, vals, stride, r, P, sc->K, sc->val, sc->idx, sc->cnt, sc->kth);
