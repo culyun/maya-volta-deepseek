@@ -2149,6 +2149,10 @@ __global__ void block_max_kernel(const float* __restrict__ score, long long stri
 // ---------------------------------------------------------------- sparse attention, a block a (head, query)
 constexpr int kAttTile = 64;
 
+#if !defined(STRATA_USE_HIP)
+#include "ds4_linear.cuh"
+#endif
+
 // kContig: query t's selected rows are ckv's rows t * sel_stride .. (the scratch of rows decoded once a query) - read
 // without sel, a warp's rows of a tile loaded kPre at a time before their dots (0: as the BF16 kernel); the
 // arithmetic the same.  kFin (DS4_FIN_FOLD): the block then applies finish_kernel<false>'s code to its own output
@@ -5572,6 +5576,22 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         pdl_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel, sel_stride, a,
                    scr->cap, scr->rows);
 #if !defined(STRATA_USE_HIP)
+        static const bool linear = [] {
+            const char* v = std::getenv("MAYA_DS4_ATTN_LINEAR");
+            return v && std::atoi(v) == 1;
+        }();
+        if (linear && (gguf::iq::bundle_mask & (1u << 29)) && d == 512 && heads == 16 &&
+            T >= 1 && T <= 6 && !a.gen && (T == 1 || fin == nullptr)) {
+            bool fits = (((uintptr_t) win | (uintptr_t) scr->rows) & 15u) == 0;
+            for (int t = 0; t < T; ++t)
+                fits &= a.win0[t] >= 0 && a.nwin[t] == 128 && a.nsel[t] >= 0 &&
+                        a.nsel[t] <= 512 && a.nsel[t] <= sel_stride && a.nsel[t] <= scr->cap;
+            if (fits) {
+                pdl_launch(linear_attn, dim3(heads, T), 256, 0, s, q, win, scr->rows, scr->cap,
+                           a, sink, heads, scale, out);
+                return;
+            }
+        }
         static const bool reg = [] {
             const char* v = std::getenv("MAYA_DS4_ATTN_REG");
             return v && std::atoi(v) == 1;
