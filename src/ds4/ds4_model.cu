@@ -595,6 +595,23 @@ struct Geo {
                         (p.get("mtp.0.attn.wq_a.trellis") != nullptr || p.get("mtp.0.attn.wq_a.weight") != nullptr)
                     ? (int) ratios.size() - nl : 0;
     }
+
+    // DS4_TEST_LAYERS=<n> (tests): the trunk's first n layers only, the drafter and the head as they are - a start reads
+    // a fraction of the experts.  The text is nonsense; what is compared within such a run (rows alone / together, a
+    // path on / off) holds.  Returns the full count, 0 when nothing was cut
+    int cut(int n) {
+        if (n < 1 || n >= nl) return 0;
+        const int full = nl;
+        ratios.erase(ratios.begin() + n, ratios.begin() + full);
+        for (std::vector<int>* v : {&kv_src, &ix_src, &eg_layers})
+            v->erase(std::remove_if(v->begin(), v->end(), [n](int il) { return il >= n; }), v->end());
+        if (cand_src >= n) cand_src = -1;
+        // (the drafter's taps: the last layers, each its own)
+        for (size_t i = 0; i < d_targets.size(); ++i)
+            d_targets[i] = std::min(d_targets[i], std::max(0, n - (int) (d_targets.size() - i)));
+        nl = n;
+        return full;
+    }
 };
 
 // DeepSeek's precompute_freqs_cis frequencies (YaRN when original_seq_len > 0), in F32 as torch computes them
@@ -3719,6 +3736,13 @@ struct Model::Impl {
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
             err = o.pack + "/ds4.txt: incomplete geometry";
             return false;
+        }
+        if (const char* v = ds4_env("DS4_TEST_LAYERS")) {
+            if (const int full = g.cut(std::atoi(v))) {
+                pk.eg_layers = std::min(pk.eg_layers, (int) g.eg_layers.size());
+                std::fprintf(stderr, "ds4: DS4_TEST_LAYERS=%d: the first %d of the model's %d layers - for tests, the text "
+                                     "is nonsense\n", g.nl, g.nl, full);
+            }
         }
         if (g.hd != 512 || g.ix_hd != 128 || g.k_exp > 8 || g.hc > 8) {
             err = "geometry not covered (head_dim " + std::to_string(g.hd) + ", index_head_dim " +
