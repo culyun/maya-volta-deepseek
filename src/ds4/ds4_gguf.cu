@@ -1017,7 +1017,8 @@ __global__ void __launch_bounds__(kThreads) mx_down_kernel(const MxArgs a) {
 // threads over more SMs.
 static int mx_combine_t() {
     static const int n = [] {
-        const char* v = std::getenv("STRATA_DS4_COMBINE_THREADS");
+        const char* v = std::getenv("MAYA_DS4_COMBINE_THREADS");
+        if (v == nullptr) v = std::getenv("STRATA_DS4_COMBINE_THREADS");
         int t = v != nullptr ? std::atoi(v) : 0;
         if (t < 32) t = 128;
         return std::min(256, (t / 32) * 32);

@@ -4625,7 +4625,7 @@ bool pdl_on() {
 #endif
 }
 
-// STRATA_DS4_RESIDENT_SKIP_W / STRATA_DS4_RESIDENT_TOPK (MAYA_ names alias them), read once; 0 = off
+// MAYA_DS4_RESIDENT_SKIP_W / MAYA_DS4_RESIDENT_TOPK (each name here: MAYA_DS4_*, else STRATA_DS4_*), read once; 0 = off
 // STRATA_DS4_RESIDENT_BIAS=F (Phase 8T): taken off the selection score of every expert that is not in VRAM, so the
 // router prefers a resident expert when the scores are close.  Selection only - the mixture weights keep the unbiased
 // scores (sc), so what is summed is still the router's own weighting.
@@ -4642,14 +4642,15 @@ struct ResidentSkip {
 };
 ResidentSkip resident_skip() {
     static const ResidentSkip rs = [] {
+        const auto either = [](const char* v, const char* old) { return v != nullptr ? v : std::getenv(old); };
         ResidentSkip r{0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f};
-        if (const char* v = std::getenv("STRATA_DS4_RESIDENT_SKIP_W")) r.w = std::max(0.0f, std::min(0.9f, (float) std::atof(v)));
-        if (const char* v = std::getenv("STRATA_DS4_RESIDENT_TOPK")) r.k = std::max(0, std::min(kPicks, std::atoi(v)));
-        if (const char* v = std::getenv("STRATA_DS4_RESIDENT_BIAS")) r.b = std::max(0.0f, std::min(1.0e6f, (float) std::atof(v)));
+        if (const char* v = either(std::getenv("MAYA_DS4_RESIDENT_SKIP_W"), "STRATA_DS4_RESIDENT_SKIP_W")) r.w = std::max(0.0f, std::min(0.9f, (float) std::atof(v)));
+        if (const char* v = either(std::getenv("MAYA_DS4_RESIDENT_TOPK"), "STRATA_DS4_RESIDENT_TOPK")) r.k = std::max(0, std::min(kPicks, std::atoi(v)));
+        if (const char* v = either(std::getenv("MAYA_DS4_RESIDENT_BIAS"), "STRATA_DS4_RESIDENT_BIAS")) r.b = std::max(0.0f, std::min(1.0e6f, (float) std::atof(v)));
         r.btop = r.b;   // (the top pick's penalty follows the general one unless it is set on its own)
-        if (const char* v = std::getenv("STRATA_DS4_RESIDENT_BIAS_TOP")) r.btop = std::max(0.0f, std::min(1.0e6f, (float) std::atof(v)));
-        if (const char* v = std::getenv("STRATA_DS4_RESIDENT_ABS")) r.abs = std::max(0.0f, std::min(1.0e6f, (float) std::atof(v)));
-        if (const char* v = std::getenv("STRATA_DS4_RESIDENT_ABS_BLOCK")) r.abs_block = std::max(0.0f, std::min(16.0f, (float) std::atof(v)));
+        if (const char* v = either(std::getenv("MAYA_DS4_RESIDENT_BIAS_TOP"), "STRATA_DS4_RESIDENT_BIAS_TOP")) r.btop = std::max(0.0f, std::min(1.0e6f, (float) std::atof(v)));
+        if (const char* v = either(std::getenv("MAYA_DS4_RESIDENT_ABS"), "STRATA_DS4_RESIDENT_ABS")) r.abs = std::max(0.0f, std::min(1.0e6f, (float) std::atof(v)));
+        if (const char* v = either(std::getenv("MAYA_DS4_RESIDENT_ABS_BLOCK"), "STRATA_DS4_RESIDENT_ABS_BLOCK")) r.abs_block = std::max(0.0f, std::min(16.0f, (float) std::atof(v)));
         return r;
     }();
     return rs;
@@ -6030,7 +6031,8 @@ bool allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
         // their rows, so the tail blocks mostly add contention and SM occupancy. Clamped to kArBlocks because
         // the flag array's stride is laid out for that many (a smaller grid simply uses a prefix of it).
         static const int ar_blocks = [] {
-            const char* v = std::getenv("STRATA_DS4_AR_BLOCKS");
+            const char* v = std::getenv("MAYA_DS4_AR_BLOCKS");
+            if (v == nullptr) v = std::getenv("STRATA_DS4_AR_BLOCKS");
             const int n = v != nullptr ? std::atoi(v) : 0;
             return (n > 0) ? std::min(n, kArBlocks) : kArBlocks;
         }();
