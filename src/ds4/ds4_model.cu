@@ -5271,17 +5271,17 @@ struct Model::Impl {
     // model is loaded, on a thread of its own (a thread a GPU), while the first person still types: the pass's kinds
     // of product (the mHC mix in F32, the FP16 projections, the indexer's FP16 weights) on zeros in the prompt
     // buffers of a fixed size (never a borrowed tail), on the device's stream - they stay zeros, nothing else is
-    // touched, so the answers are what they were.  A prompt that comes first waits for it (blas_wait: never longer
-    // than its own first products would have taken), and so does a picture (its room may be those buffers); one that
-    // comes before it started stops it
+    // touched, so the answers are what they were.  Whatever comes first waits for it (blas_wait): a window, a prompt, a
+    // picture (its room may be those buffers)
     std::thread blas_th;
     std::mutex blas_mu;
     std::atomic<bool> blas_skip{false};
+    std::atomic<bool> blas_busy{false};   // (started and not joined yet)
     void blas_warm_start() {
         if (chunk <= 0 || chunks.empty() || tri_of(ds4_env("DS4_PROMPT_WARM")) == 0) return;
+        blas_busy.store(true, std::memory_order_release);
         blas_th = std::thread([this] {
-            std::lock_guard<std::mutex> lk(blas_mu);
-            if (blas_skip.load()) return;
+            if (blas_skip.load()) return;   // (the model is going away)
             const double t0 = now_ms();
             std::vector<std::thread> th;
             for (size_t di = 0; di < chunks.size(); ++di)
@@ -5292,9 +5292,16 @@ struct Model::Impl {
                              th.size() == 1 ? "" : "s", now_ms() - t0);
         });
     }
+    // Every pass waits here, a decode window too, not only a prompt's: a cuBLAS kernel's first load holds the CUDA
+    // driver's lock until its GPU is idle, a member of a group spins on its GPU until the others' parts of the sum are
+    // in, and a member that has yet to launch its part needs that lock - a window beside the warm-up could stop for
+    // good (seen on 4x V100: GPU 0 idle, the others at 100%).  Always run to its end, never skipped: a first product in
+    // the middle of a pass would be the same wait.  One load when it is done
     void blas_wait() {
-        blas_skip.store(true);
+        if (!blas_busy.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lk(blas_mu);
+        if (blas_th.joinable()) blas_th.join();
+        blas_busy.store(false, std::memory_order_release);
     }
     void blas_warm_dev(size_t di) {
         Chunk& c = *chunks[di];
@@ -22005,6 +22012,7 @@ struct Model::Impl {
                 err = "token " + std::to_string(tk[t]) + " out of range";
                 return false;
             }
+        blas_wait();
         const int64_t p0 = pos;
         slot_held = false;   // (the state grows now: what slot_save took is no longer the conversation)
         for (int t = 0; t < T; ++t) {
@@ -23644,6 +23652,7 @@ struct Model::Impl {
                 return false;
             }
         }
+        blas_wait();
         seq_park();   // (every conversation's host state in sqs while the rows run)
         WinPlan& wp = wplan;
         wp.nrow = T;
