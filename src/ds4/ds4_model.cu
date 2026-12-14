@@ -48,6 +48,7 @@
 #include "ds4_store.hpp"
 #include "ds4_undo_log.hpp"
 #include "ds4_router_exact.hpp"
+#include "ds4_group.cuh"
 #include "ds4_vision.cuh"
 #include "strata/kernels/cpu/exl3_cpu.hpp"
 #include "strata/kernels/exl3.hpp"
@@ -23219,7 +23220,20 @@ struct Model::Impl {
                 mw.grp_start = d.grp_start;
                 mw.grp_ent = d.grp_ent;
                 mw.n_groups = d.n_groups;
-                gf::moe_win_group(mw, s);
+#if !defined(STRATA_USE_HIP)
+                static const bool group_fast = [] {
+                    const char* v = std::getenv("MAYA_DS4_GROUP_FAST");
+                    return v != nullptr && std::atoi(v) == 1;
+                }();
+                if (group_fast && (gg::iq::bundle_mask & (1u << 27)) && nm == 4 &&
+                    T >= 2 && T <= 6 && mw.k >= 1 && mw.k <= 8) {
+                    group_ballot_kernel<32><<<1, 1024, 0, s>>>(mw);
+                    CK(cudaGetLastError());
+                } else
+#endif
+                {
+                    gf::moe_win_group(mw, s);
+                }
                 x3::WinArgs wa;
                 wa.grp_ptr = d.grp_ptr;
                 wa.grp_start = d.grp_start;
