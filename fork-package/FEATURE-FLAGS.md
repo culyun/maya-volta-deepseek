@@ -1,15 +1,39 @@
 # Feature flags and production state
 
-Compared against official v1.1.60 `8b0a449c599fbb370a1dcc0979ae7c84d4310529`.
-Values below are the **configured** values as of 2026-11-24 (env file, then the config's env block, then the
-unit drop-in; see `production-settings.json`). The 2026-11-13 version of this table was read from a live
-process; this refresh was written with the service stopped. Unset means not configured, not proof a feature
-could never run under another configuration.
-See `FLAG-OCCURRENCES.md` for every DS4/STRATA/MAYA name in added or removed
-patch lines, exact source references, and the filtered live values. The source
-has conditional paths, compile-time guards and aliases: setting a flag alone
-is not proof a path executes. Some knobs are existing upstream knobs rather than
-new implementation in this patch.
+Compared against official v1.1.60 `8b0a449c599fbb370a1dcc0979ae7c84d4310529`. The values in use were read from the live
+engine on 14 December 2026 ([`production-settings.json`](production-settings.json)). Unset means not configured.
+[`FLAG-OCCURRENCES.md`](FLAG-OCCURRENCES.md) gives the source lines. Some are upstream settings, not additions here.
+
+## Added 9-14 December 2026
+
+All opt-in. "Bit" is the switch a request can turn off with `strata_tune {"bundle": <mask>}`, for comparisons inside one
+process. Each kernel gives the same bits as the one it replaces. Gains are what was measured on four V100S.
+
+| Setting | Meaning | Bit | In use |
+|---|---|---|---|
+| `DS4_INDEX_TC` | Indexer scores on Volta's FP16 tensor cores. | 14 | `1` |
+| `MAYA_DS4_INDEX_FAST` | Faster key decoding for the above, 6 rows or fewer. | 23 | `1` |
+| `DS4_DOWN_ZC` | Prompt reading: streamed down-projection columns gathered by the GPU out of pinned RAM, this many blocks. | - | `16` |
+| `MAYA_IQ_DN_PAIR`, `MAYA_DS4_DN_TP4` | Down-projection with four rows a warp (upstream 6fff5b9e), and its TP4 form for the 768-wide member. | 15, 16 | `1`, `1` |
+| `MAYA_DS4_Q8_UNIFORM`, `MAYA_DS4_Q8_VECTOR` | Q8_0 products without per-column checks; whole 16-byte loads. | 17, 25 | `1`, `1` |
+| `MAYA_DS4_Q8_SUBWARP` | Short Q8_0 rows, two a warp. 5-27% less kernel time; +0.2% in the engine, not shown to matter alone. | 19 | `1` |
+| `MAYA_DS4_Q6_UNIFORM` | Q6_K output and draft projections without per-column checks. | 22 | `1` |
+| `MAYA_DS4_AR5_ROWS` | Most rows a window's sum may have for the one-exchange form with five blocks. | 18 | `6` |
+| `MAYA_DS4_TP4_POST` | That sum and the residual step after it in one kernel. | 24 | `1` |
+| `MAYA_DS4_ATTN_REG`, `MAYA_DS4_ATTN_LINEAR` | Decode attention with the query in registers; a kernel for full windows. | 21, 29 | `1`, `1` |
+| `MAYA_DS4_ROUTER_EXACT` | F32 router matrices that are widened BF16 read as BF16. `1` keeps one copy; `2` keeps both for comparisons and uses more VRAM. | 26 | `2` |
+| `MAYA_DS4_GROUP_FAST` | Grouping a short window's experts by warp ballots. | 27 | `1` |
+| `MAYA_DS4_ROUTE_RANK` | The router's picks by rank instead of repeated maxima. | 28 | `1` |
+| `MAYA_DS4_TOPK_RADIX` | The indexer's 512 picks by radix passes within warps. | 30 | `1` |
+| `MAYA_DS4_IQ2_PACKED` | IQ2 codebooks in 4 bits a value. 3-26% less kernel time; +1.6% on short prompts. | 31 | `1` |
+| `DS4_UNDO_DRAFT` | The undo log covers the drafter's windows too. One conversation only: no effect with `--parallel 2`. | 20 | `1` |
+| `DS4_LOOKUP_DEEP` | Prompt lookup searches further back for long matches. Shares bit 19. | 19 | unset |
+| `DS4_TEST_LAYERS` | Tests: load the first n layers only. The text is nonsense. | - | unset |
+
+`MAYA_DS4_RESIDENT_*`, `MAYA_DS4_AR_BLOCKS` and `MAYA_DS4_COMBINE_THREADS` are read by the engine under these names since
+14 December; before, only their `STRATA_` names were, and the server set those.
+
+## Earlier settings
 
 | Flag(s) | Meaning and default in reconstructed source | Live state |
 |---|---|---|
@@ -39,15 +63,9 @@ new implementation in this patch.
 | `MAYA_LOOP_TOOL_REPS_ANY`, `MAYA_LOOP_TOOL_BLOCK_ANY` | Whole-conversation repeated tool-call note/block thresholds. Source defaults 6/9. | `4` / `6` |
 | `AR_TRACE`, `MX_TRACE`, `MAYA_HAVE_NVTX` | Compile-time trace switches/header detection, not ordinary runtime flags. AR/MX trace macros are commented out; NVTX availability depends on build headers. | no AR/MX trace build enabled in carried source |
 
-Upstream runtime controls selected by this installation include `MAYA_DS4_HC_FUSE=2`,
-`MAYA_DS4_ROUTE_FUSE=2`, `MAYA_DS4_DECODE_TRIM=15`, `DS4_IQ_RP=4`,
-`DS4_IQ_AHEAD=1`, `DS4_TP_GGUF_UNEVEN=1`, `DS4_DRAFT_COST=1` and stock
-DSpark. These are not automatically local source additions. The complete
-filtered live process snapshot is in `production-settings.json`; it deliberately
-omits unrelated process environment and credentials.
+Upstream settings in use include `MAYA_DS4_HC_FUSE=2`, `MAYA_DS4_ROUTE_FUSE=2`, `MAYA_DS4_DECODE_TRIM=15`, `DS4_IQ_RP=4`,
+`DS4_IQ_AHEAD=1`, `DS4_TP_GGUF_UNEVEN=1` and `DS4_DRAFT_COST=1`.
 
-The current executable (`71ef5c38…`, built 2026-11-25 from production commit `7215099`) was built using CUDA 12.8, SM70, Release `-O3`,
-`DS4_CUDA_PEER_AR=1`, and `STRATA_NATIVE_EXPERTS=1`. The configured deployment is
-TP4, one serving slot, the Huihui UD-IQ2_XXS pack with the D1 drafter (`maya-ds4-d1`), 1,048,576 context, prefill chunk 1024, DSpark on/confidence
-0.5, vision on and four V100S at 150 W. These are machine-specific deployment
-choices, not assumed upstream defaults.
+The engine in use (`fc506346...`, built 2026-12-14 from `503b50d4`) runs TP4 with two serving slots of 524,288 tokens, a
+UD-IQ2_XXS pack with the D1 drafter, prefill chunk 1024, DSpark at confidence 0.5, vision on, and four V100S at 150 W.
+These are choices for one machine, not defaults.

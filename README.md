@@ -8,6 +8,28 @@ pruning or expert-tail skipping (`STRATA_DS4_RESIDENT_TOPK=0`,
 `STRATA_DS4_RESIDENT_SKIP_W=0`). Adaptive resident-expert routing is enabled
 and can change which experts are selected which may slightly change numerics, though the answers will always arrive to same conclusion.
 
+## Checkpoint, 14 December 2026
+
+This is the engine running on the four-V100S machine since 14 December: two conversations at once, 512K tokens each.
+Every kernel added since the 7 December version is behind a setting and off by default;
+[`fork-package/FEATURE-FLAGS.md`](fork-package/FEATURE-FLAGS.md) lists them.
+
+Each row compares the engine with itself, its settings switched per request, on the same prompt, seed and drafts (gain:
+the mean over pairs). All
+the output was identical.
+
+| Conversation | 12 December kernels | This checkpoint | Gain | Pairs |
+| :--- | :---: | :---: | :---: | :---: |
+| Short prompts | 82.4 tok/s | 92.7 tok/s | +12.3% | 48 |
+| 34K tokens | 106.0 tok/s | 127.2 tok/s | +20.0% | 8 |
+| 150K tokens | 90.2 tok/s | 109.7 tok/s | +21.6% | 8 |
+
+It also fixes a stall at startup: a short first request within seconds of a start could hang a tensor-parallel group
+for good. The cuBLAS warm-up that runs after a load and the first decode step could wait on each other.
+The fixed engine did not stall in 12 starts; the one before it stalled in 2 of 3 under the same conditions.
+
+The snapshot below is older and was not repeated for this checkpoint.
+
 ## Context-length performance snapshot
 
 Measured on a Proxmox VM with a Epyc 7452, 110gb of memory on the VM, four 150 W Tesla V100S GPUs with P2P TP4 passed through, stock DSpark, greedy

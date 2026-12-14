@@ -51,8 +51,8 @@ key/value pairs into the target service's environment and review
 [`fork-package/FEATURE-FLAGS.md`](fork-package/FEATURE-FLAGS.md) for defaults,
 aliases, and which settings are local additions versus upstream controls.
 
-The captured setup was four Tesla V100S GPUs at 150 W each, TP4, one serving
-slot, and 1,048,576-token context. The model pack, weights, Engram files, service
+The captured setup (14 December 2026) was four Tesla V100S GPUs at 150 W each, TP4, two
+serving slots (`--parallel 2`), and 524,288 tokens of context each. The model pack, weights, Engram files, service
 unit, and host-specific paths are not included. Do not treat its settings as
 validated for a different GPU count, model pack, memory budget, or operating
 system. In particular, the active resident-expert routing penalty can change

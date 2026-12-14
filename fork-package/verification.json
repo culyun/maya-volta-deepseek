@@ -1,27 +1,16 @@
 {
+  "refreshed": "2026-12-14",
   "upstream_commit": "8b0a449c599fbb370a1dcc0979ae7c84d4310529",
-  "patch_sha256": "69304909b2eaaaeb4a038de5a9b8ae13e50afd6dabff788ae221115ae2beadea",
-  "patch_applied_to_clean_upstream": true,
-  "changed_files_checked": 16,
-  "production_binary_sha256": "2b93332d9ceeff5f1d471a69ac55675d5dd9894701f3853b12762cc5d6a05fc7",
-  "binary_rebuild_performed": false,
-  "diff_check": "The production tree keeps one trailing space in src/ds4/ds4_main.cpp; the package now carries it byte for byte so the fork matches the production commit exactly.",
+  "source_commit": "156434c8b62d88c7adfede5751eef47450093cdf",
+  "patch_sha256": "79c3e36cf3f8c843c451e86581a3c683bdba4acded6e255ae32eb57868bcbef4",
+  "changed_files": 36,
   "clean_build": {
-    "performed": true,
     "configuration": "CMake 3.31.6, CUDA 12.8.93, GCC 12.2, Release, CUDA SM70",
-    "executable_sha256": "2179f17e1fd89991e8f7eb6c17b9c1f734a431a9a8c20fae39a9146a72779a77",
-    "ctest_passed": [
-      "ds4_undo_log_test",
-      "ds4_logprobs_test",
-      "ds4_iq512_rows",
-      "ds4_iq512_rows_default",
-      "ds4_iq_host_test"
-    ]
+    "executable_sha256": "fc61e1a6a28c93f5cf0ba7ddc05c7308ab209118975a2c92aad15d2323b769cc"
   },
-  "refreshed": "2026-11-24",
-  "production_source_commit": "09fbffd96feda3233eee158bbcf08599c0e401c7",
-  "production_source_branch": "maya-volta-deepseek-1.1.60-prod (worktree /home/oui/maya-v1.1.60-port)",
-  "fork_tree_matches_production_commit": 16,
-  "production_binary_built": "2026-11-22 12:50 from the production source tree (no source file newer than the binary)",
-  "production_source_commit_short": "7215099"
+  "engine_in_use": {
+    "source_commit": "503b50d443fba931496396f9aa5c71f39aea439c",
+    "executable_sha256": "fc506346e396231c3ba48427dd1a59aac3c5e3a77c8e7a45298c4f61a54c8351"
+  },
+  "device_functions_identical": 2630
 }

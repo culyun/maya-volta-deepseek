@@ -1,12 +1,25 @@
 # Source differences from Maya v1.1.60
 
-This package carries the production source patch against the official Maya
-v1.1.60 commit `8b0a449c599fbb370a1dcc0979ae7c84d4310529`. Since the 2026-11-25
-refresh it is the exact diff of the production commit `7215099` (branch
-`maya-volta-deepseek-1.1.60-prod`), the source of the running engine `71ef5c38…`. The complete diff is
-[`production-v1.1.60.patch`](production-v1.1.60.patch); its changed hunks are
-indexed in [`HUNK-INDEX.md`](HUNK-INDEX.md). Performance observations for each
-change are summarized in the [README](README.md#changes-and-measured-performance-impact).
+The exact diff of commit `156434c8` against the official Maya v1.1.60 commit
+`8b0a449c599fbb370a1dcc0979ae7c84d4310529`: [`production-v1.1.60.patch`](production-v1.1.60.patch), its hunks indexed in
+[`HUNK-INDEX.md`](HUNK-INDEX.md). Settings are in [`FEATURE-FLAGS.md`](FEATURE-FLAGS.md).
+
+## Added 7-14 December 2026
+
+| Changed file | Source change |
+|---|---|
+| `src/ds4/ds4_model.cu` | Every decode step waits for the cuBLAS warm-up after a load (the startup stall); sum and residual step fused; short windows grouped by ballots; F32 routers packed when exact; drafter windows in the undo log; `DS4_DOWN_ZC`; `DS4_TEST_LAYERS`. |
+| `src/ds4/ds4_kernels.cu` | Indexer scores on FP16 tensor cores; one-exchange sums for 1-6 rows; ranked router picks; attention with the query in registers. |
+| `src/ds4/ds4_linear.cuh`, `ds4_radix.cuh`, `ds4_group.cuh` | New: full-window decode attention, ordered top-512 selection, expert grouping. |
+| `src/ds4/ds4_iq.cu`, `ds4_iq2_packed.hpp`, `ds4_iq_dn_pair.hpp` | Packed IQ2 codebooks; paired down-projection; expert kernels for 2, 3 and 6 entries; Q6_K without per-column checks. |
+| `src/ds4/ds4_gguf.cu` | Q8_0 products for uniform jobs, with 16-byte loads, and two short rows a warp. |
+| `src/ds4/ds4_main.cpp` | Kept conversations found again after a stopped read (upstream #906, #1272); trusted lookup rounds without a draft; background requests. |
+| `src/ds4/ds4_lane_parity.cpp` | Upstream 70cca1d7: a dangling list in the self-test. |
+| `src/spec/`, `include/strata/spec/` | Trusted lookup and an optional deeper search. |
+| `serve/loop_guard.py`, `serve/server.py` | Notes for near-identical repeated tool calls; per-request `bundle`, `bg` and `lookup_trust`. |
+| `tests/`, `tools/ds4/` | Tests for the undo log, exact routers and paired down-projection; a generator and checker for the packed codebooks. |
+
+## Earlier changes
 
 | Changed file | Source change |
 |---|---|
@@ -27,14 +40,7 @@ change are summarized in the [README](README.md#changes-and-measured-performance
 | `src/kernels/cpu/iq_avx2.cpp` | Adds a compiler unroll hint to the IQ1_M row-dot loop. |
 | `tests/ds4_undo_log_test.cpp` | Tests the undo-log overwrite and restore index contract. |
 
-The configured settings (2026-11-24) include `DS4_UNDO_LOG=8192`, `MAYA_DS4_THP=0`, `DS4_UNDO_HOST=1`,
-`DS4_INDEX_ALL_FAST=1`, `STRATA_DS4_AR_BLOCKS=8`, and resident routing controls.
-Optional paths such as direct gather, packed attention, P2P, score-weighted cache,
-and lane-wait bypass were unset in that snapshot. See
-[`FEATURE-FLAGS.md`](FEATURE-FLAGS.md) and
-[`production-settings.json`](production-settings.json) for the captured
-configuration. Resident routing can change which experts are selected, so
-output equivalence is not established by source inspection or throughput tests.
+Resident routing can change which experts are selected, so output equality with upstream is not established.
 
 ## Not in the production commit
 

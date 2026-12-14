@@ -1,82 +1,110 @@
 {
   "CMakeLists.txt": {
-    "fork_sha256": "f05b4787adb5d1ac53bd81629515656fc967064642f413728f0510460afaca79",
-    "production_commit_sha256": "f05b4787adb5d1ac53bd81629515656fc967064642f413728f0510460afaca79",
-    "match": true
+    "sha256": "5f8f8d79a6f3b65f2b18edf2e5486c1d011aee7243f0580b16bdeeaddb39b42b"
+  },
+  "include/strata/spec/draft_policy.hpp": {
+    "sha256": "e37029d3ed42dce95f760c8723db2c74764603c7cc9184b6b23fedbda77a151d"
+  },
+  "include/strata/spec/suffix_drafter.hpp": {
+    "sha256": "09ca94420798b85968aaf3b149026cffeebdb8ea38116b55cfa7c494e618ca8c"
   },
   "serve/loop_guard.py": {
-    "fork_sha256": "1e82ed44cb3d4400de98b390a69b5a36989ce4751c8c84375eb4ec7a910cd6e3",
-    "production_commit_sha256": "1e82ed44cb3d4400de98b390a69b5a36989ce4751c8c84375eb4ec7a910cd6e3",
-    "match": true
+    "sha256": "edc9bf4a2d3dba014f104b9096214ef645d4759ecd9b2f41e907ba825fcb6d55"
   },
   "serve/server.py": {
-    "fork_sha256": "2c98b3540300ff25f925670ea472678323221dafcad236b0b01b62799ad2d5ff",
-    "production_commit_sha256": "2c98b3540300ff25f925670ea472678323221dafcad236b0b01b62799ad2d5ff",
-    "match": true
+    "sha256": "ffbbc80699d130c03f0426fd8ff7044bb7d3e9db91295b0abfbf68196d7139f7"
+  },
+  "serve/test_loop_guard.py": {
+    "sha256": "1eb8dd4ca8cd0cdb8abd57f9ce45ae4639c408fad2e3a226c4780cde5333ff4c"
+  },
+  "serve/test_server.py": {
+    "sha256": "a8ca05cf26e4ae6ada73004725d9cf7b8034050ea89cffe836a0048f54f8bf22"
   },
   "serve/web/monitor.js": {
-    "fork_sha256": "6bb653b22c5d6815440704272253751768d8b34dd8b691d301c16402ca8d4a8a",
-    "production_commit_sha256": "6bb653b22c5d6815440704272253751768d8b34dd8b691d301c16402ca8d4a8a",
-    "match": true
+    "sha256": "6bb653b22c5d6815440704272253751768d8b34dd8b691d301c16402ca8d4a8a"
   },
   "src/ds4/ds4_gguf.cu": {
-    "fork_sha256": "cabbdc91498787e7997f347b9cfa9ca27fa503c79a020fcdc1924d165d17c7cb",
-    "production_commit_sha256": "cabbdc91498787e7997f347b9cfa9ca27fa503c79a020fcdc1924d165d17c7cb",
-    "match": true
+    "sha256": "138d0de14f94d7e8dcadbee741a2860691ab5a226fd3a194eb98ebe0fcad1b50"
+  },
+  "src/ds4/ds4_group.cuh": {
+    "sha256": "d4ee551e7079b6b87c69bfe6913b9f4bfd4ff36718f9f28d871f80870b753c22"
   },
   "src/ds4/ds4_iq.cu": {
-    "fork_sha256": "aeb176de63c0490ea1f6ce736cb7f775e8a1b075f33da25c00ea062db4ba9a12",
-    "production_commit_sha256": "aeb176de63c0490ea1f6ce736cb7f775e8a1b075f33da25c00ea062db4ba9a12",
-    "match": true
+    "sha256": "e28e98e5f4f14987a83a4023d13568847b834feec22b1221076d69e6b98233d9"
+  },
+  "src/ds4/ds4_iq.cuh": {
+    "sha256": "54df0a73a8d8dfc3a6a58756b47ec5872ac973978e86b5ea9eb639cc99f0075b"
+  },
+  "src/ds4/ds4_iq2_packed.hpp": {
+    "sha256": "4f59cc6bb14d0b3229a0da6ce710f44a9c35a30d6288bffca44c98d06a0b1115"
   },
   "src/ds4/ds4_iq_cpu.cpp": {
-    "fork_sha256": "350dafd1ebbc83c2bc955c1b9d5551b695270c418babde5c4c11271d882a73b4",
-    "production_commit_sha256": "350dafd1ebbc83c2bc955c1b9d5551b695270c418babde5c4c11271d882a73b4",
-    "match": true
+    "sha256": "350dafd1ebbc83c2bc955c1b9d5551b695270c418babde5c4c11271d882a73b4"
+  },
+  "src/ds4/ds4_iq_dn_pair.hpp": {
+    "sha256": "6ef4d26fdced6ea5a16c630443d15ac4aa84067ae0a8237bdbffab41ab665cf0"
   },
   "src/ds4/ds4_kernels.cu": {
-    "fork_sha256": "0d598b238087ac3be4121f02f3e32f741e2b6ab018aaab4f6017b5ee6e252aad",
-    "production_commit_sha256": "0d598b238087ac3be4121f02f3e32f741e2b6ab018aaab4f6017b5ee6e252aad",
-    "match": true
+    "sha256": "9bf1b5c2322212a3e7ed8034358d4422d77f424cc25319b8c92a37cc000167ff"
   },
   "src/ds4/ds4_kernels.cuh": {
-    "fork_sha256": "aad5cadf10cde15344ae830970f87cc71da1f30ab860ac3156e67cc9176863c1",
-    "production_commit_sha256": "aad5cadf10cde15344ae830970f87cc71da1f30ab860ac3156e67cc9176863c1",
-    "match": true
+    "sha256": "87d974cfc8d50a6e6ee7cbb0727fb54a703f4345985f1f9dbc8f06f1837228cb"
+  },
+  "src/ds4/ds4_lane_parity.cpp": {
+    "sha256": "cb5c12b1f1ae6892d07d7282e91ae12879240e223786fb5ce31e8935c2bb0062"
+  },
+  "src/ds4/ds4_linear.cuh": {
+    "sha256": "9d468955ac46153c54c00e58c2faad91e8bb0f2c610954cb311977ca360ad2b5"
   },
   "src/ds4/ds4_main.cpp": {
-    "fork_sha256": "72f492203bbc75717168924fc2834f139c96dcbc3967254e2765cd3fa8733ae1",
-    "production_commit_sha256": "72f492203bbc75717168924fc2834f139c96dcbc3967254e2765cd3fa8733ae1",
-    "match": true
+    "sha256": "9018053bb392b7974b3f3e3411314c07474e5063594adf621b5adaafb16e7183"
   },
   "src/ds4/ds4_model.cu": {
-    "fork_sha256": "3d7ab812bb1cd697d8e36f571bb391e1076f5372b6ab38068276ab2e85c885c0",
-    "production_commit_sha256": "3d7ab812bb1cd697d8e36f571bb391e1076f5372b6ab38068276ab2e85c885c0",
-    "match": true
+    "sha256": "cfe84588d8e524b5ba497ca5c2848fa6e7bcfb4e36ac81e10545fe12f76c1181"
   },
   "src/ds4/ds4_model.hpp": {
-    "fork_sha256": "8498af872f3f908cbb1637c896518e3e4f6b24f3cabd786138f9a9b168014742",
-    "production_commit_sha256": "8498af872f3f908cbb1637c896518e3e4f6b24f3cabd786138f9a9b168014742",
-    "match": true
+    "sha256": "6396f49f94846e769660a81a8f16f266beb24c5930d82dd2b345b12dbe959fdc"
   },
   "src/ds4/ds4_os.hpp": {
-    "fork_sha256": "4b02810c2586e45ec6fd4533922c53acdd229605db04d646ad2f572bc0f75d17",
-    "production_commit_sha256": "4b02810c2586e45ec6fd4533922c53acdd229605db04d646ad2f572bc0f75d17",
-    "match": true
+    "sha256": "4b02810c2586e45ec6fd4533922c53acdd229605db04d646ad2f572bc0f75d17"
+  },
+  "src/ds4/ds4_radix.cuh": {
+    "sha256": "87d474accffccf2eb3323073df9246f7b8ec9755e399fe60c169610f8aca0edf"
+  },
+  "src/ds4/ds4_router_exact.hpp": {
+    "sha256": "6ed87851bb612e18a87c8b9bb2b69092fad8c46a330dde5f54d9fcdb545e2d6b"
   },
   "src/ds4/ds4_undo_log.hpp": {
-    "fork_sha256": "344d189321e8d76c21e0e2d7c1273a89e38608f3538f1e602c968b448c5cd871",
-    "production_commit_sha256": "344d189321e8d76c21e0e2d7c1273a89e38608f3538f1e602c968b448c5cd871",
-    "match": true
+    "sha256": "11dbbcb2d1fff1493db758f7762fc023157cc79e25637b74dbb41d4a06a3fc29"
   },
   "src/kernels/cpu/iq_avx2.cpp": {
-    "fork_sha256": "9d3816c4d91df6231dacab733488fa3e6319047aef980f2a6003f095f227aec9",
-    "production_commit_sha256": "9d3816c4d91df6231dacab733488fa3e6319047aef980f2a6003f095f227aec9",
-    "match": true
+    "sha256": "9d3816c4d91df6231dacab733488fa3e6319047aef980f2a6003f095f227aec9"
+  },
+  "src/spec/draft_policy.cpp": {
+    "sha256": "0c7d06a79c53a326542524734c7d20e13c1ab88e4de66336456101d30fe08e2e"
+  },
+  "src/spec/draft_policy_test.cpp": {
+    "sha256": "5be331a16b6c275ab3561e843bab5871fb88e0f90d4c8aa1ccecde1f3519c816"
+  },
+  "src/spec/suffix_drafter.cpp": {
+    "sha256": "ef5f5c8fd8822f2a9472147459210c6fb9b90022ac9d4885d37c396502c72b94"
+  },
+  "src/spec/suffix_drafter_test.cpp": {
+    "sha256": "dfa13df4eaff7161e70f5a80a55b35e03198f592adf030fbec696047ed768a4a"
+  },
+  "tests/ds4_iq_dn_pair_test.cpp": {
+    "sha256": "78ea9984f054608c4de313c5dafb37f1951b57209dac89da6421821b0e14301e"
+  },
+  "tests/ds4_router_exact_test.cpp": {
+    "sha256": "886bdfc300cfa69bdb69be21b49520376ca9b90965d08262d6b9c812362e7eab"
   },
   "tests/ds4_undo_log_test.cpp": {
-    "fork_sha256": "a89cd57e9b22ece9eff0a2f0f03b9dd18d432d715e9a2ad98fae31c56e218bd8",
-    "production_commit_sha256": "a89cd57e9b22ece9eff0a2f0f03b9dd18d432d715e9a2ad98fae31c56e218bd8",
-    "match": true
+    "sha256": "51cb67a7acde08b637c2cd9b8fe2be086a38bcf40af2f6b4ca4acae52c8eb9a7"
+  },
+  "tools/ds4/gen_iq2_packed.py": {
+    "sha256": "56f83d8624e319cfeccc2dc2325a5820d98f6fbc5b233f6220eafc352ad0f6f6"
+  },
+  "tools/ds4/slot_keep_test.py": {
+    "sha256": "147306a866670f00f210e14a5838355bb4e98b0e03e6a2613da3a3a907100408"
   }
 }

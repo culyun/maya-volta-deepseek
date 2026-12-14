@@ -22,3 +22,21 @@ executable `71ef5c38…` was built in `/home/oui/maya-v1.1.60-build` from that t
 with `DS4_UNDO_VERIFY=1` (3 rewinds through speculatively committed rows, 1,180 slots, 0 bad); split drafter probe 391,
 draft acceptance unchanged (80–88 % by position), quality suite 21/24 (twice) against 21/24 for a control. Measurements:
 `/home/oui/MAYA-DECODE-CAPTURE-2026-11-24.md` §6–7.
+
+## Checkpoint - 2026-12-14
+
+- **Engine in use:** `fc506346...`, from `503b50d4`.
+- **Source here:** `156434c8`. After `503b50d4`: `MAYA_` names read directly for a few settings, HIP guards, and a portable
+  pause instruction. Built from a fresh clone (the llama.cpp checkout reused): `fc61e1a6...`.
+- **Same GPU code:** the 2,630 device functions of both builds disassemble the same, names' build hashes aside. The GPU
+  results below were measured on the engine in use and were not repeated on this build.
+- **CPU tests:** 18 of 18 engine tests; 948 server tests (39 skipped); 920 tools tests (5 skipped).
+- **GPU tests:** `ds4_gguf_test` (all, `--rows`, `--trims`, 5120 x 768, 5120 x 512): 0 failures.
+- **Exactness:** 64 pairs at fixed drafts (48 short, 8 at 34K, 8 at 150K): all output identical to the earlier kernels.
+  Two conversations together against each alone: logits the same in 190 of 190 rows.
+- **Sampled, adaptive drafts:** 85.6 to 91.2 tokens/s against the 13 December kernels, +6.7% (95% interval 4.7 to 8.5), 48 pairs.
+- **Startup stall:** 0 of 12 starts of the fixed engine; before the fix, 2 of 3 with cuBLAS out of the file cache.
+- **In use:** two conversations of 96K and 105K tokens at once; each found its own three facts, none of the other's.
+
+Not tested: other GPU counts, the HIP and Windows builds, two conversations near 512K each.
+
