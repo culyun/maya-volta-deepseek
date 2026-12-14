@@ -550,6 +550,75 @@ __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
         }
 }
 
+// A short Q8_0 row (K 512, 768 or 1280: 16, 24 or 40 blocks) leaves half of q8_mv_kernel's 32 lanes idle - its lane is
+// the block.  Here a warp takes two rows, 16 lanes each: a row's lanes L < 16 sum blocks L and L + 32 in `lo`, L + 16 in
+// `hi` - q8_mv_kernel's lanes L and L ^ 16 - so lo + hi is warp_sum's first step, then ^8, ^4, ^2, ^1 within the half
+// warp: the same bits.  Grid (max rows / (2 kSubWarps), jobs); every row 16-byte aligned (q8_uniform checks)
+constexpr int kSubWarps = 4;
+// q8_words_s in one funnel shift a word (__funnelshift_rc: the shift may be 32)
+__device__ __forceinline__ float q8_words_1(const uint32_t* st, int i, int* v) {
+    const int o = 34 * i, w = o >> 2, sh = (o & 3) * 8;   // (sh: 0 or 16)
+    uint32_t a[9];
+#pragma unroll
+    for (int j = 0; j < 9; ++j) a[j] = st[w + j];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = (int) __funnelshift_rc(a[j], a[j + 1], sh + 16);
+    return __half2float(__ushort_as_half((uint16_t) (a[0] >> sh)));
+}
+template <int NC, int K>
+__device__ __forceinline__ void q8_sub_block(const BfJob& b, const uint32_t* st, int kb, float* acc) {
+    int v[8];
+    const float dw = q8_words_1(st, kb, v);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const int4* xp = (const int4*) (b.xq + c * K + kb * 32);
+        const int4 xa = xp[0], xb = xp[1];
+        int sum = __dp4a(v[0], xa.x, 0);
+        sum = __dp4a(v[1], xa.y, sum);
+        sum = __dp4a(v[2], xa.z, sum);
+        sum = __dp4a(v[3], xa.w, sum);
+        sum = __dp4a(v[4], xb.x, sum);
+        sum = __dp4a(v[5], xb.y, sum);
+        sum = __dp4a(v[6], xb.z, sum);
+        sum = __dp4a(v[7], xb.w, sum);
+        acc[c] = fmaf(dw * b.xd[c * (K / 32) + kb], (float) sum, acc[c]);
+    }
+}
+template <int NC, int K>
+__global__ void __launch_bounds__(32 * kSubWarps) q8_sub_kernel(const BfJobs J) {
+    pdl_wait();
+    pdl_trigger();
+    constexpr int NB = K / 32, U = NB * kQ8Bytes / 16;   // (blocks a row, its uint4s)
+    static_assert(NB >= 16 && NB <= 48 && NB % 8 == 0, "two rows a warp: 16 to 48 blocks, whole uint4s");
+    __shared__ __align__(16) uint4 stage[kSubWarps][2 * U];
+    const BfJob& b = J.j[blockIdx.y];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, sub = lane & 15, half = lane >> 4;
+    const int row0 = (blockIdx.x * kSubWarps + warp) * 2, row = row0 + half;
+    if (row0 >= b.n) return;   // (the whole warp; an odd last row: its other half sums that row again, not written)
+    const uint4* src = (const uint4*) ((const uint8_t*) b.w + (size_t) (row < b.n ? row : row0) * b.ld);
+    uint4* own = stage[warp] + half * U;
+#pragma unroll
+    for (int i = 0; i < (U + 15) / 16; ++i) {
+        const int j = i * 16 + sub;
+        if (j < U) own[j] = src[j];
+    }
+    __syncwarp();
+    float lo[NC], hi[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) lo[c] = hi[c] = 0.0f;
+    const uint32_t* st = (const uint32_t*) own;
+    q8_sub_block<NC, K>(b, st, sub, lo);
+    if (sub + 16 < NB) q8_sub_block<NC, K>(b, st, sub + 16, hi);
+    if (sub + 32 < NB) q8_sub_block<NC, K>(b, st, sub + 32, lo);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float v = lo[c] + hi[c];
+#pragma unroll
+        for (int d = 8; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+        if (sub == 0 && row < b.n) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+    }
+}
+
 // DS4_Q8MV_TC=1 (default off): q8_mv on the tensor cores (sm_80+ mma m16n8k32 s8): a CTA 16 MT rows of a job, 8 warps.  A block's int32 sums are
 // the mma's (exact, the dp4a chain's); the float part is q8_mv_kernel's: class L = kb mod 32 (q8_mv's lane) its blocks in
 // order, fmaf(dw * xd, (float) sum, acc), then warp_sum's tree (pairs L, L^16 first, then ^8, ^4, ^2, ^1).  A warp
@@ -1830,12 +1899,37 @@ static bool q8_uniform(const BfJobs& jobs, int nj, int max_n, int nc, cudaStream
         const char* v = std::getenv("MAYA_DS4_Q8_VECTOR");
         return v && std::atoi(v) == 1;
     }();
+    // MAYA_DS4_Q8_SUBWARP=1 (opt-in): short rows two a warp (q8_sub_kernel) - a V100S, 1-6 columns: 5120 x 512 16-27%,
+    // 5120 x 768 9-17%, 8192 x 1280 5-13% less time (from 2 columns: one gained nothing)
+    static const bool sub_env = [] {
+        const char* v = std::getenv("MAYA_DS4_Q8_SUBWARP");
+        return v && std::atoi(v) == 1;
+    }();
     const int k = jobs.j[0].k;
+    bool sub = sub_env && (iq::bundle_mask & 524288u) && (k == 512 || k == 768 || (k == 1280 && nc >= 2));
     bool aligned = vec && (iq::bundle_mask & (1u << 25)) && (k == 1280 || k == 5120);
     for (int i = 0; i < nj; ++i) {
         const auto& job = jobs.j[i];
         if (job.ncol != nc) return false;
-        if (job.k != k || (job.ld & 15) || ((uintptr_t) job.w & 15u)) aligned = false;
+        if (job.k != k || (job.ld & 15) || ((uintptr_t) job.w & 15u)) aligned = sub = false;
+    }
+    if (sub) {
+        const dim3 g2((unsigned) ((max_n + 2 * kSubWarps - 1) / (2 * kSubWarps)), (unsigned) nj);
+        switch (nc) {
+#define Q8_SUB(N, K) pdl_launch(q8_sub_kernel<N, K>, g2, 32 * kSubWarps, 0, stream, jobs)
+#define Q8_SUB_N(N) case N: if (k == 512) { Q8_SUB(N, 512); } else if (k == 768) { Q8_SUB(N, 768); } else { Q8_SUB(N, 1280); } return true
+            Q8_SUB_N(1);
+            Q8_SUB_N(2);
+            Q8_SUB_N(3);
+            Q8_SUB_N(4);
+            Q8_SUB_N(5);
+            Q8_SUB_N(6);
+#undef Q8_SUB_N
+#undef Q8_SUB
+        }
+    }
+    for (int i = 0; i < nj; ++i) {
+        const auto& job = jobs.j[i];
         if (nc == 6 && job.k != 1280 && job.k != 5120) return false;
     }
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
