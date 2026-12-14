@@ -3403,6 +3403,44 @@ __device__ __forceinline__ unsigned route_keep(const float* sc, const int* pick,
     return m;
 }
 
+// Adapt glm_fast.cu's topk_rank to this single finite row, a multiple of 32.
+// Earlier lanes win ties, exactly as in the repeated maximum reductions.
+__device__ void route_rank_384(const float* sel, int E, int k, int* out) {
+    const int e = threadIdx.x, wb = e & ~31;
+    if (e < k) out[e] = -1;
+    __syncthreads();
+    if (e < E) {
+        const float v = sel[e];
+        int r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+        const float4* s4 = (const float4*) sel;
+#pragma unroll 4
+        for (int q = 0; q < wb / 4; ++q) {
+            const float4 o = s4[q];
+            r0 += o.x >= v;
+            r1 += o.y >= v;
+            r2 += o.z >= v;
+            r3 += o.w >= v;
+        }
+#pragma unroll
+        for (int j = wb; j < wb + 32; ++j) {
+            const float o = sel[j];
+            r0 += (o > v) | ((o == v) & (j < e));
+        }
+#pragma unroll 4
+        for (int q = (wb + 32) / 4; q < E / 4; ++q) {
+            const float4 o = s4[q];
+            r0 += o.x > v;
+            r1 += o.y > v;
+            r2 += o.z > v;
+            r3 += o.w > v;
+        }
+        const int r = r0 + r1 + r2 + r3;
+        if (r < k) out[r] = e;
+    }
+    __syncthreads();
+}
+
+template <bool Rank>
 __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restrict__ logits,
                                                             const float* __restrict__ bias, int n, int k,
                                                             float route_scale, const unsigned long long* __restrict__ vram,
@@ -3413,6 +3451,8 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     pdl_wait();
     pdl_trigger();
     __shared__ float sc[1024], bs[1024];
+    __shared__ __align__(16) float scores[Rank ? 384 : 1];
+    int valid = 1;
     __shared__ float bv[32];
     __shared__ int bi[32];
     __shared__ int pick[16];
@@ -3427,37 +3467,71 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
         // (Phase 8T) the resident bias, and (8AB) a separate penalty for the first pick: applied a selection round at
         // a time below, so the router's own top expert can be kept while the lower slots are held to VRAM.
         bs[i] = sc[i] + bias[i];
+        if constexpr (Rank) {
+            const float adjusted = bs[i] - ((rs_b > 0.0f && vram[i] == 0ull) ? rs_b : 0.0f);
+            scores[i] = adjusted;
+            valid &= isfinite(adjusted) && adjusted > -FLT_MAX;
+        }
     }
-    __syncthreads();
+    bool ready = false;
+    if constexpr (Rank) ready = __syncthreads_and(valid);
+    else __syncthreads();
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
     unsigned nf = 0u;   // (thread 0's: the picks that found no finite score)
-    for (int r = 0; r < k; ++r) {
-        const float fr = (r == 0) ? rs_btop : rs_b;
-        float best = -FLT_MAX;
-        int bix = 0x7fffffff;
-        for (int i = threadIdx.x; i < n; i += blockDim.x) {
-            const float v = bs[i] - ((fr > 0.0f && vram != nullptr && vram[i] == 0ull) ? fr : 0.0f);
-            if (v > best || (v == best && i < bix)) best = v, bix = i;
+    if (ready) {
+        route_rank_384(scores, n, k, pick);
+    } else {
+        for (int r = 0; r < k; ++r) {
+            const float fr = (r == 0) ? rs_btop : rs_b;
+            float best = -FLT_MAX;
+            int bix = 0x7fffffff;
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                const float v = bs[i] - ((fr > 0.0f && vram != nullptr && vram[i] == 0ull) ? fr : 0.0f);
+                if (v > best || (v == best && i < bix)) best = v, bix = i;
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+                if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
+            }
+            if (lane == 0) bv[wp] = best, bi[wp] = bix;
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                float b = -FLT_MAX;
+                int ix = 0x7fffffff;
+                for (int q = 0; q < (int) (blockDim.x >> 5); ++q)
+                    if (bv[q] > b || (bv[q] == b && bi[q] < ix)) b = bv[q], ix = bi[q];
+                if (ix >= n) ix = 0, nf |= 1u << r;   // (no finite score left in the row: a pick in bounds, no weight)
+                pick[r] = ix;
+                bs[ix] = -FLT_MAX;
+            }
+            __syncthreads();
         }
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
-            if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
-        }
-        if (lane == 0) bv[wp] = best, bi[wp] = bix;
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            float b = -FLT_MAX;
-            int ix = 0x7fffffff;
-            for (int q = 0; q < (int) (blockDim.x >> 5); ++q)
-                if (bv[q] > b || (bv[q] == b && bi[q] < ix)) b = bv[q], ix = bi[q];
-            if (ix >= n) ix = 0, nf |= 1u << r;   // (no finite score left in the row: a pick in bounds, no weight)
-            pick[r] = ix;
-            bs[ix] = -FLT_MAX;
-        }
-        __syncthreads();
     }
-    if (threadIdx.x == 0) {
+    if (ready) {
+        const int r = threadIdx.x;
+        if (r < 32) {
+            float s = 0.0f;
+            for (int q = 0; q < k; ++q) s += sc[pick[q]];
+            const int id = r < k ? pick[r] : 0;
+            const unsigned long long ptr = r < k ? vram[id] : 0ull;
+            const bool cpu = __any_sync(0xffffffffu, r < k && ptr == 0ull);
+            if (r < k) {
+                const float wv = sc[id] / (s + 1e-20f) * route_scale;
+                idx[(size_t) t * kPicks + r] = id;
+                w[(size_t) t * kPicks + r] = wv;
+                plan_ptr[(size_t) t * kPicks + r] = ptr;
+                if (req != nullptr) {
+                    req->ids[t][r] = id;
+                    req->w[t][r] = wv;
+                }
+            }
+            if (r == 0) {
+                on_cpu = cpu;
+                if (cpu && cpu_any != nullptr) atomicOr(cpu_any, 1);
+            }
+        }
+    } else if (threadIdx.x == 0) {
         float s = 0.0f;
         for (int r = 0; r < k; ++r) s += ((nf >> r) & 1u) ? 0.0f : sc[pick[r]];
         int cpu = 0;
@@ -4587,7 +4661,19 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
         const float f = rs.abs * (1.0f + rs.abs_block * (float) (T > 1 ? T - 1 : 0));
         rb = f; rbt = f;
     }
-    pdl_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
+    auto kernel = route_publish_kernel<false>;
+#if !defined(STRATA_USE_HIP)
+    static const bool use_rank = [] {
+        const char* v = std::getenv("MAYA_DS4_ROUTE_RANK");
+        return v && std::atoi(v) == 1;
+    }();
+    // The fast path computes one fixed ordering. Rank-dependent penalties and
+    // weight-dependent pruning must retain the original sequential selection.
+    if (use_rank && (gguf::iq::bundle_mask & (1u << 28)) && n == 384 && k == 6 &&
+        T > 0 && T <= 6 && vram && rb == rbt && rs.w <= 0.0f && rs.k <= 0)
+        kernel = route_publish_kernel<true>;
+#endif
+    pdl_launch(kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
                vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, rb, rbt);
     if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done);
 }
