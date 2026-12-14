@@ -550,6 +550,7 @@ __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
         }
 }
 
+#if !defined(STRATA_USE_HIP)
 // A short Q8_0 row (K 512, 768 or 1280: 16, 24 or 40 blocks) leaves half of q8_mv_kernel's 32 lanes idle - its lane is
 // the block.  Here a warp takes two rows, 16 lanes each: a row's lanes L < 16 sum blocks L and L + 32 in `lo`, L + 16 in
 // `hi` - q8_mv_kernel's lanes L and L ^ 16 - so lo + hi is warp_sum's first step, then ^8, ^4, ^2, ^1 within the half
@@ -618,6 +619,7 @@ __global__ void __launch_bounds__(32 * kSubWarps) q8_sub_kernel(const BfJobs J) 
         if (sub == 0 && row < b.n) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
     }
 }
+#endif
 
 // DS4_Q8MV_TC=1 (default off): q8_mv on the tensor cores (sm_80+ mma m16n8k32 s8): a CTA 16 MT rows of a job, 8 warps.  A block's int32 sums are
 // the mma's (exact, the dp4a chain's); the float part is q8_mv_kernel's: class L = kb mod 32 (q8_mv's lane) its blocks in
@@ -1899,12 +1901,16 @@ static bool q8_uniform(const BfJobs& jobs, int nj, int max_n, int nc, cudaStream
         const char* v = std::getenv("MAYA_DS4_Q8_VECTOR");
         return v && std::atoi(v) == 1;
     }();
+#if !defined(STRATA_USE_HIP)
     // MAYA_DS4_Q8_SUBWARP=1 (opt-in): short rows two a warp (q8_sub_kernel) - a V100S, 1-6 columns: 5120 x 512 16-27%,
     // 5120 x 768 9-17%, 8192 x 1280 5-13% less time (from 2 columns: one gained nothing)
     static const bool sub_env = [] {
         const char* v = std::getenv("MAYA_DS4_Q8_SUBWARP");
         return v && std::atoi(v) == 1;
     }();
+#else
+    constexpr bool sub_env = false;
+#endif
     const int k = jobs.j[0].k;
     bool sub = sub_env && (iq::bundle_mask & 524288u) && (k == 512 || k == 768 || (k == 1280 && nc >= 2));
     bool aligned = vec && (iq::bundle_mask & (1u << 25)) && (k == 1280 || k == 5120);
@@ -1913,6 +1919,7 @@ static bool q8_uniform(const BfJobs& jobs, int nj, int max_n, int nc, cudaStream
         if (job.ncol != nc) return false;
         if (job.k != k || (job.ld & 15) || ((uintptr_t) job.w & 15u)) aligned = sub = false;
     }
+#if !defined(STRATA_USE_HIP)
     if (sub) {
         const dim3 g2((unsigned) ((max_n + 2 * kSubWarps - 1) / (2 * kSubWarps)), (unsigned) nj);
         switch (nc) {
@@ -1928,6 +1935,7 @@ static bool q8_uniform(const BfJobs& jobs, int nj, int max_n, int nc, cudaStream
 #undef Q8_SUB
         }
     }
+#endif
     for (int i = 0; i < nj; ++i) {
         const auto& job = jobs.j[i];
         if (nc == 6 && job.k != 1280 && job.k != 5120) return false;

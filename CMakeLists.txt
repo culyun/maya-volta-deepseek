@@ -260,11 +260,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(ds4_marks_test tests/ds4_marks_test.cpp)
   target_link_libraries(ds4_marks_test PRIVATE strata_warnings)
   add_test(NAME ds4_marks_test COMMAND ds4_marks_test)
-  # maya-ds4's undo log (DS4_UNDO_LOG): the overwritten-slot replay contract restore() implements
+  # MAYA_DS4_ROUTER_EXACT: a gate stored as F32 is taken as BF16 only when every value is a widened BF16
   add_executable(ds4_router_exact_test tests/ds4_router_exact_test.cpp)
   target_link_libraries(ds4_router_exact_test PRIVATE strata_warnings)
   add_test(NAME ds4_router_exact_test COMMAND ds4_router_exact_test)
 
+  # maya-ds4's undo log (DS4_UNDO_LOG): the overwritten-slot replay contract restore() implements
   add_executable(ds4_undo_log_test tests/ds4_undo_log_test.cpp)
   target_link_libraries(ds4_undo_log_test PRIVATE strata_warnings)
   add_test(NAME ds4_undo_log_test COMMAND ds4_undo_log_test)
