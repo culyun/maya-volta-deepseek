@@ -1072,7 +1072,7 @@ struct Worker {
         if (us <= 0) return;
         const auto t0 = std::chrono::steady_clock::now();
         while (!ready()) {
-            for (int i = 0; i < 32; ++i) __builtin_ia32_pause();
+            for (int i = 0; i < 32; ++i) cpu_relax();
             if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(us)) return;
         }
     }
