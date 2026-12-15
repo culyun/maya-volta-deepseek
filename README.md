@@ -28,6 +28,44 @@ It also fixes a stall at startup: a short first request within seconds of a star
 for good. The cuBLAS warm-up that runs after a load and the first decode step could wait on each other.
 The fixed engine did not stall in 12 starts; the one before it stalled in 2 of 3 under the same conditions.
 
+## DeepSeek-V4.1-Flash-1214 (15 December 2026)
+
+DeepSeek's 1214 RL checkpoint runs on this checkpoint's engine with no engine change. Unsloth's
+[UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) uses the 1017 recipe: the same tensor
+names, shapes and types, 156.88 GB of routed experts and a Q5_K Engram table, so it takes the same VRAM / RAM split.
+Every weight changed, though, so the drafter and vision tower must be rebuilt from 1214 files:
+
+```sh
+# the drafter: DeepSeek's three drafter shards (model-00044..46-of-00048 of deepseek-ai/DeepSeek-V4.1-Flash-1214)
+python tools/ds4/drafter_pack.py --dir <shards>
+python tools/ds4/drafter_pack.py --dir <shards> --requant xs2 --experts IQ2_XXS --dense Q8_0 --lib <libggml-base.so> --out <model>/dspark
+# the vision tower: unsloth's 1214 mmproj-BF16.gguf
+python tools/ds4/vision_pack.py --dir <model>/vision --mmproj <model>/mmproj-BF16.gguf
+python tools/ds4/pack_gguf.py --model <model>/UD-IQ2_XXS --drafter <model>/dspark/dspark-xs2.json --vision <model>/vision
+maya-ds4 --pack <model>/UD-IQ2_XXS/maya-ds4 --pack-info
+```
+
+The serve front end needs no change either: 1214's `encoding/encoding.py` renders the same prompt text as 1017's (it
+adds `tokenize_prompt`, which keeps special-token spellings in user text as plain text), and the tokenizer is identical.
+Give the 1214 pack its own expert profile file: the engine writes routing counts back to it.
+
+Measured on the four-V100S machine, two conversations at once, 512K tokens each, with the page cache warm (the first
+requests after a start read the new 135 GB Engram file from disk: 76.0 tok/s for one conversation):
+
+| | 1017 UD-IQ2_XXS | 1214 UD-IQ2_XXS |
+| :--- | :---: | :---: |
+| One conversation | 82.5 tok/s | 88.0 tok/s |
+| Two at once (sum) | 115.4 tok/s | 119.0 tok/s |
+| Drafts kept | 75.6% | 78.5% |
+
+The two models write different text for the same prompts, so these are not paired comparisons (8 single and 6 pair
+requests per model). AtomicChat's 1214 AD-IQ2_XS does not load: its Engram table is Q4_K, which the engine does not
+read, and its experts need about 31 GB more RAM.
+
+`drafter_pack.py --requant` now turns off transparent huge pages for itself and keeps its threads busy: beside a
+running engine the requant was on course for over three hours, nearly all of it in the kernel compacting memory; it now takes
+about six minutes with `--jobs 20`, with the same output bytes.
+
 The snapshot below is older and was not repeated for this checkpoint.
 
 ## Context-length performance snapshot

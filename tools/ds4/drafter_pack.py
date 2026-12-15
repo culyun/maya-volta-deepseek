@@ -99,8 +99,14 @@ def requant(d: pathlib.Path, name: str, experts: str, dense: str, lib: str, jobs
     """dspark.bin's tensors again with the routed experts in `experts` and the dense matrices (the ones the engine reads
     as matrices) in `dense`, through ggml's quantizers (libggml-base): dspark-<name>.bin / .json beside it - a smaller
     drafter (pack_gguf.py --drafter dspark-<name>)."""
+    import collections
     import ctypes
     from concurrent.futures import ThreadPoolExecutor
+    if sys.platform.startswith("linux"):
+        # no transparent huge pages for this process (PR_SET_THP_DISABLE): with the engine running beside it, RAM is
+        # fragmented and every large array's fault tried to compact memory - 2026-12-15, 95% of the run's CPU time in
+        # the kernel (16,000 s system to 711 s user) and hours for a 4 GB drafter; minutes without
+        ctypes.CDLL(None).prctl(41, 1, 0, 0, 0)
     g = ctypes.CDLL(lib)
     g.ggml_quantize_chunk.restype = ctypes.c_size_t
     g.ggml_quantize_chunk.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
@@ -147,17 +153,27 @@ def requant(d: pathlib.Path, name: str, experts: str, dense: str, lib: str, jobs
     o = pathlib.Path(out) if out else d
     o.mkdir(parents=True, exist_ok=True)
     items = list(src["tensors"])
+    # a window of 4 x jobs tensors in flight, written in order as the oldest is done: a slow tensor no longer holds the
+    # pool idle until a whole batch is through (the batches of 2 x jobs kept ~5 of 8 threads busy)
     with (o / ("dspark-%s.bin.part" % name)).open("wb") as f, ThreadPoolExecutor(jobs) as ex:
-        for i0 in range(0, len(items), 2 * jobs):
-            for t, odt, q, shape, role in ex.map(prep, items[i0:i0 + 2 * jobs]):
-                if role is None or role != prev:   # (a role's experts back to back: expert e at the first's + e x size)
-                    pad = (-off) % ALIGN
-                    f.write(b"\0" * pad)
-                    off += pad
-                f.write(q.tobytes())
-                entries.append([t, odt, off, q.nbytes, shape])
-                off += q.nbytes
-                prev = role
+        it, pending = iter(items), collections.deque()
+        for item in it:
+            pending.append(ex.submit(prep, item))
+            if len(pending) >= 4 * jobs:
+                break
+        while pending:
+            t, odt, q, shape, role = pending.popleft().result()
+            nxt = next(it, None)
+            if nxt is not None:
+                pending.append(ex.submit(prep, nxt))
+            if role is None or role != prev:   # (a role's experts back to back: expert e at the first's + e x size)
+                pad = (-off) % ALIGN
+                f.write(b"\0" * pad)
+                off += pad
+            f.write(q.tobytes())
+            entries.append([t, odt, off, q.nbytes, shape])
+            off += q.nbytes
+            prev = role
     (o / ("dspark-%s.bin.part" % name)).replace(o / ("dspark-%s.bin" % name))
     (o / ("dspark-%s.json" % name)).write_text(json.dumps({"from": "dspark.bin", "experts": experts, "dense": dense,
                                                           "tensors": entries,
