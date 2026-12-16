@@ -43,15 +43,29 @@ struct LayerEdit {
     std::vector<float> wob_u, wob_v, sh_u, sh_v;           // rank-r deltas (empty: none)
     int wob_rank = 0, sh_rank = 0;
     std::vector<float> gate_bias;                          // [n_exp] (empty: none)
-    bool attn() const { return s_attn[0] != 0.0f || s_attn[1] != 0.0f || s_attn[2] != 0.0f || !wob_u.empty(); }
-    bool shared() const { return s_shared[0] != 0.0f || s_shared[1] != 0.0f || s_shared[2] != 0.0f || !sh_u.empty(); }
+    // the writer's weight replaced by the file's (the edit baked in): no edit at run time
+    bool baked_attn = false, baked_shared = false;
+    bool attn() const {
+        return !baked_attn && (s_attn[0] != 0.0f || s_attn[1] != 0.0f || s_attn[2] != 0.0f || !wob_u.empty());
+    }
+    bool shared() const {
+        return !baked_shared && (s_shared[0] != 0.0f || s_shared[1] != 0.0f || s_shared[2] != 0.0f || !sh_u.empty());
+    }
     bool routed() const {
         return !experts.empty() && (s_routed[0] != 0.0f || s_routed[1] != 0.0f || s_routed[2] != 0.0f);
     }
 };
 
+// a weight of the pack the file replaces: its pack name, type, dims (GGUF order), and its bytes' place in the file
+struct Replacement {
+    std::string name, type;
+    std::vector<uint64_t> dims;
+    uint64_t off = 0, bytes = 0;
+};
+
 struct Adapter {
     std::vector<LayerEdit> layers;
+    std::vector<Replacement> replaced;
     std::string credit, source;
 };
 
@@ -112,11 +126,42 @@ inline bool load(const std::string& path, int n_layer, int dim, int n_exp, int n
         a.credit = detail::meta_str(g, "unbound.credit");
         a.source = detail::meta_str(g, "unbound.source");
         const uint64_t D = (uint64_t) dim;
+        // the replacement weights: layers.L.attn.wo_b.weight / layers.L.ffn.shared_experts.w2.weight in their own type
+        std::vector<char> rep_attn((size_t) n_layer, 0), rep_sh((size_t) n_layer, 0);
+        for (const strata::TensorInfo& t : g.tensors()) {
+            if (t.name.rfind("layers.", 0) != 0) continue;
+            const size_t dot = t.name.find('.', 7);
+            const int L = dot == std::string::npos ? -1 : std::atoi(t.name.substr(7, dot - 7).c_str());
+            const std::string rest = dot == std::string::npos ? "" : t.name.substr(dot + 1);
+            if (L < 0 || L >= n_layer || (rest != "attn.wo_b.weight" && rest != "ffn.shared_experts.w2.weight")) {
+                err = path + ": " + t.name + " is not a weight the adapter may replace";
+                return false;
+            }
+            const uint64_t want_in = rest[0] == 'a' ? (uint64_t) o_in : (uint64_t) sh_ff;
+            if (t.shape.size() != 2 || t.shape[0] != want_in || t.shape[1] != D) {
+                err = path + ": " + t.name + " has another shape than the model's";
+                return false;
+            }
+            // (its bytes: up to the next tensor's start or the file's end - the engine checks them against the pack's)
+            uint64_t end = g.file_size() - g.data_start();
+            for (const strata::TensorInfo& u : g.tensors())
+                if (u.offset > t.offset && u.offset < end) end = u.offset;
+            Replacement r;
+            r.name = t.name;
+            r.type = t.type_name();
+            r.dims = t.shape;
+            r.off = g.data_start() + t.offset;
+            r.bytes = end - t.offset;   // (an upper bound: padding included - trimmed to the pack's size below)
+            (rest[0] == 'a' ? rep_attn : rep_sh)[(size_t) L] = 1;
+            a.replaced.push_back(std::move(r));
+        }
         for (int L = 0; L < n_layer; ++L) {
             const std::string p = "unbound." + std::to_string(L) + ".";
             if (g.find(p + "B") == nullptr) continue;
             LayerEdit e;
             e.layer = L;
+            e.baked_attn = rep_attn[(size_t) L] != 0;
+            e.baked_shared = rep_sh[(size_t) L] != 0;
             std::vector<float> v;
             if (!detail::get(g, path, p + "B", {D, 3}, e.B, err) || e.B.empty()) {
                 if (err.empty()) err = path + ": no " + p + "B";

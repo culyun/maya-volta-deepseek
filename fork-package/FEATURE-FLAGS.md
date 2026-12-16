@@ -39,7 +39,7 @@ Off unless given. It has not been run on GPUs yet: see `tools/unbound/README.md`
 
 | Setting | Meaning | Default | In use |
 |---|---|---|---|
-| `--unbound FILE` (`MAYA_DS4_UNBOUND`) | Applies nokeep labs' DeepSeek-V4.1-Flash-1214 Unbound v2 overlay to the unedited GGUF weights as the model runs, for every conversation. `FILE` is the adapter `tools/unbound/make_adapter.py` writes. GGUF packs only. | unset | unset |
+| `--unbound FILE` (`MAYA_DS4_UNBOUND`) | Applies nokeep labs' DeepSeek-V4.1-Flash-1214 Unbound v2 overlay to the unedited GGUF weights as the model runs, for every conversation. `FILE` is the adapter `tools/unbound/make_adapter.py` writes. A baked adapter (`DENSE=`) also replaces the attention output and shared-expert weights; only the routed experts are then edited at run time. GGUF packs only. | unset | unset |
 
 ## Added 15 December 2026
 

@@ -227,6 +227,38 @@ void q8_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, 
     const dim3 grid((unsigned) ((k / 32 + kWarps - 1) / kWarps), (unsigned) rows);
     pdl_launch(q8_quant_kernel, grid, kThreads, 0, s, x, ldx, k, q, d);
 }
+// (the Unbound adapter) row r's scale row, or null: row r is pick r of a [T][8] routing (an edited expert's: its d row)
+struct UnbQ {
+    const int* ridx = nullptr;
+    const int* slot = nullptr;
+    int n_exp = 0;
+    const float* d = nullptr;
+    size_t dld = 0;
+};
+__device__ __forceinline__ const float* unbq_row(const UnbQ& u, int r) {
+    if (u.ridx == nullptr) return nullptr;
+    const int x = u.ridx[r];
+    const int sl = x >= 0 && x < u.n_exp ? u.slot[x] : -1;
+    return sl < 0 ? nullptr : u.d + (size_t) sl * u.dld;
+}
+// q8_quant_kernel's rounding of rows scaled as they are read (x[c] * dr[c] for the rows of edited experts)
+__global__ void __launch_bounds__(kThreads) q8_quant_unb_kernel(const float* __restrict__ x, size_t ldx, int k,
+                                                                int8_t* __restrict__ q, float* __restrict__ d,
+                                                                const UnbQ u) {
+    pdl_wait();
+    pdl_trigger();
+    const int r = blockIdx.y, b = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b * 32 >= k) return;
+    const float* dr = unbq_row(u, r);
+    float v = x[(size_t) r * ldx + (size_t) b * 32 + lane];
+    if (dr != nullptr) v *= dr[(size_t) b * 32 + lane];
+    float am = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float sc = am / 127.0f;
+    q[(size_t) r * k + (size_t) b * 32 + lane] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+    if (lane == 0) d[(size_t) r * (k / 32) + b] = sc;
+}
 // (DS4_Q8_BATCH) a mv call's int8 inputs in one launch: job z's rows as q8_quant_kernel rounds them, bit for bit -
 // the same warp a 32-block; a job's blocks past its k and rows past its rows end at once
 struct Q8Job {
@@ -297,15 +329,15 @@ __device__ __forceinline__ int q8k_nearest(float fval) {   // ggml's nearest_int
     memcpy(&i, &val, 4);
     return (i & 0x007fffff) - 0x00400000;
 }
-__global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict__ x, size_t ldx, int k,
-                                                        int8_t* __restrict__ q, float* __restrict__ d) {
-    pdl_wait();
-    pdl_trigger();
+template <bool kUnb>
+__device__ __forceinline__ void q8k_quant_body(const float* __restrict__ x, size_t ldx, int k, int8_t* __restrict__ q,
+                                               float* __restrict__ d, const float* __restrict__ dr) {
     __shared__ float s_am[8];
     __shared__ int s_at[8];
     const int r = blockIdx.y, j = (int) threadIdx.x, lane = j & 31, w = j >> 5;
     const size_t at = (size_t) blockIdx.x * 256 + (size_t) j;
-    const float v = x[(size_t) r * ldx + at];
+    float v = x[(size_t) r * ldx + at];
+    if (kUnb && dr != nullptr) v *= dr[at];
     float am = fabsf(v);
     int ix = j;   // (the first index of the largest magnitude: ties keep the lower one)
 #pragma unroll
@@ -325,13 +357,26 @@ __global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict_
     int8_t qv = 0;
     float dv = 0.0f;
     if (amax > 0.0f) {
-        const float mx = x[(size_t) r * ldx + (size_t) blockIdx.x * 256 + (size_t) s_at[0]];
+        float mx = x[(size_t) r * ldx + (size_t) blockIdx.x * 256 + (size_t) s_at[0]];
+        if (kUnb && dr != nullptr) mx *= dr[(size_t) blockIdx.x * 256 + (size_t) s_at[0]];
         const float iscale = __fdiv_rn(-127.0f, mx);
         qv = (int8_t) min(127, q8k_nearest(__fmul_rn(iscale, v)));
         dv = __fdiv_rn(1.0f, iscale);
     }
     q[(size_t) r * k + at] = qv;
     if (lane == 0) d[(size_t) r * (k / 32) + at / 32] = dv;
+}
+__global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict__ x, size_t ldx, int k,
+                                                        int8_t* __restrict__ q, float* __restrict__ d) {
+    pdl_wait();
+    pdl_trigger();
+    q8k_quant_body<false>(x, ldx, k, q, d, nullptr);
+}
+__global__ void __launch_bounds__(256) q8k_quant_unb_kernel(const float* __restrict__ x, size_t ldx, int k,
+                                                            int8_t* __restrict__ q, float* __restrict__ d, const UnbQ u) {
+    pdl_wait();
+    pdl_trigger();
+    q8k_quant_body<true>(x, ldx, k, q, d, unbq_row(u, blockIdx.y));
 }
 void q8k_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
     pdl_launch(q8k_quant_kernel, dim3((unsigned) (k / 256), (unsigned) rows), 256, 0, s, x, ldx, k, q, d);
@@ -362,6 +407,22 @@ bool lane_parity_on() {
 void iq_act_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
     if (iq_q8k() && k % 256 == 0) q8k_quant(x, ldx, rows, k, q, d, s);
     else q8_quant(x, ldx, rows, k, q, d, s);
+}
+// (the Unbound adapter) the experts' h rounded for their down projection (mx: q8_quant's, else iq_act_quant's) with
+// the edited experts' rows scaled by their d as they are read - one launch, as without it
+static void act_quant_unb(bool mx, const float* x, size_t ldx, int rows, int k, int8_t* q, float* d,
+                          const x3::UnbRouted& ur, cudaStream_t s) {
+    UnbQ u;
+    u.ridx = ur.ridx;
+    u.slot = ur.slot;
+    u.n_exp = ur.n_exp;
+    u.d = ur.d;
+    u.dld = ur.d_ld;
+    if (!mx && iq_q8k() && k % 256 == 0)
+        pdl_launch(q8k_quant_unb_kernel, dim3((unsigned) (k / 256), (unsigned) rows), 256, 0, s, x, ldx, k, q, d, u);
+    else
+        pdl_launch(q8_quant_unb_kernel, dim3((unsigned) ((k / 32 + kWarps - 1) / kWarps), (unsigned) rows), kThreads, 0, s,
+                   x, ldx, k, q, d, u);
 }
 
 // 8 E2M1 codes (a word of 4 code bytes) -> their values as int8: .x the low nibbles' (values 0..3 of the word's bytes),
@@ -2219,7 +2280,7 @@ __device__ void unb_project(float* __restrict__ y, const float* __restrict__ B, 
 __device__ __forceinline__ int unb_row(const UnbMap& m, int t, int i, int& sl) {
     const int e = t * 8 + i;
     const int x = m.ridx[e];
-    sl = x >= 0 && (m.n_exp <= 0 || x < m.n_exp) ? m.slot[x] : -1;
+    sl = x >= 0 && x < m.n_exp ? m.slot[x] : -1;
     if (sl < 0) return -1;
     if (m.pos != nullptr) {
         const int r = m.pos[e] - m.r0;
@@ -2324,6 +2385,7 @@ static UnbMap unb_map(const x3::UnbRouted& u, const unsigned long long* plan, in
     UnbMap m;
     m.ridx = u.ridx;
     m.slot = u.slot;
+    m.n_exp = u.n_exp;
     m.plan = plan;
     m.k = k;
     return m;
@@ -2340,10 +2402,10 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     m.hq = sc->hq;
     m.hd = sc->hd;
     const bool mx = mx_role(a.lay, false);
-    if (a.unb.ridx != nullptr)   // (the Unbound adapter: the edited experts' inputs scaled by their columns' d)
-        unb_scale_picks(const_cast<float*>(h), (size_t) a.n_ff, 1, unb_map(a.unb, a.plan_ptr, a.k), a.unb.d, a.unb.d_ld,
-                        a.n_ff, s);
-    (mx ? q8_quant : iq_act_quant)(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
+    if (a.unb.ridx != nullptr)   // (the Unbound adapter: the edited experts' inputs scaled by d as they are rounded)
+        act_quant_unb(mx, h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, a.unb, s);
+    else
+        (mx ? q8_quant : iq_act_quant)(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
     if (!mx) {   // a low-bit down: ds4_iq's, then the same combine
         iq::Args ia;
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down", false)) return;
@@ -2424,9 +2486,10 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
     else iq::gate_up(ia, groups, a.T, s);
     // (rows of picks not on the device: unused)
-    if (a.unb.ridx != nullptr)   // (the Unbound adapter: the edited experts' inputs scaled by their columns' d)
-        unb_scale_picks(a.h, (size_t) a.n_ff, a.T, unb_map(a.unb, a.plan_ptr, a.k), a.unb.d, a.unb.d_ld, a.n_ff, s);
-    (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+    if (a.unb.ridx != nullptr)   // (the Unbound adapter: the edited experts' inputs scaled by d as they are rounded)
+        act_quant_unb(mx_d, a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, a.unb, s);
+    else
+        (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
     else iq::down(ia, groups, a.T, s);
     if (a.unb.ridx != nullptr)   // (... and their outputs projected)

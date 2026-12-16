@@ -388,6 +388,7 @@ struct Tensor {
     int file = -1;
     uint64_t off = 0, bytes = 0;
     std::vector<int64_t> shape;
+    bool ovr = false;   // (the Unbound adapter's replacement: its bytes at off in Pack::ofd, read - never mapped)
 };
 
 struct Pack {
@@ -406,12 +407,14 @@ struct Pack {
     std::vector<std::pair<uint8_t*, size_t>> maps;   // file -> its read-only mapping (map(): the experts in place)
     std::vector<os::fd_t> dfds;   // (gguf) file -> unbuffered (os::open_direct; kBadFd: buffered reads only)
     std::vector<os::fd_t> pfds;   // (gguf) file -> for reads from many threads at once (os::open_par)
+    os::fd_t ofd = os::kBadFd;    // the Unbound adapter's file, when it replaces tensors (Tensor::ovr)
 
     ~Pack() {
         for (auto& m : maps) os::unmap(m.first, m.second);
         for (os::fd_t fd : fds) os::close_fd(fd);
         for (os::fd_t fd : dfds) os::close_fd(fd);
         for (os::fd_t fd : pfds) os::close_fd(fd);
+        if (ofd != os::kBadFd) os::close_fd(ofd);
     }
     // file i mapped whole, read-only (once; not thread-safe: called while loading)
     const uint8_t* map(int file) {
@@ -551,7 +554,10 @@ struct Pack {
             return os::pread_par(pfds[(size_t) file], dst, n, off);
         return os::pread_full(fds[(size_t) file], dst, n, off);
     }
-    bool read(const Tensor& x, void* dst) const { return read_at(x.file, x.off, x.bytes, dst); }
+    bool read(const Tensor& x, void* dst) const {
+        if (x.ovr) return os::pread_full(ofd, dst, x.bytes, x.off);
+        return read_at(x.file, x.off, x.bytes, dst);
+    }
     const uint8_t* at(int file, uint64_t off) const { return maps[(size_t) file].first + off; }   // (gguf: mapped)
 };
 
@@ -3867,6 +3873,25 @@ struct Model::Impl {
                 return false;
             }
             if (!unbound::load(o.unbound, g.nl, g.dim, g.n_exp, g.ff, g.o_groups * g.o_lora, g.ff, unb, err)) return false;
+            // its replacement weights (the attention output and shared expert baked with the edit): the pack's
+            // tensors of those names read from the adapter instead - same type, shape and size, or refused
+            if (!unb.replaced.empty()) {
+                pk.ofd = os::open_ro(o.unbound);
+                if (pk.ofd == os::kBadFd) { err = o.unbound + ": cannot open"; return false; }
+                for (const unbound::Replacement& r : unb.replaced) {
+                    auto it = pk.t.find(r.name);
+                    if (it == pk.t.end()) { err = o.unbound + ": " + r.name + " is not in the pack"; return false; }
+                    Tensor& t = it->second;
+                    std::vector<int64_t> sh(r.dims.rbegin(), r.dims.rend());
+                    // (r.bytes runs to the next tensor: the pack's size and at most 31 bytes of alignment after it)
+                    if (t.dtype != r.type || t.bytes > r.bytes || r.bytes - t.bytes >= 32 || t.shape != sh) {
+                        err = o.unbound + ": " + r.name + " (" + r.type + ") does not match the pack's (" + t.dtype + ")";
+                        return false;
+                    }
+                    t.off = r.off;
+                    t.ovr = true;
+                }
+            }
             unb_of.assign((size_t) g.nl, -1);
             unb_slot.assign((size_t) g.nl, {});
             int na = 0, ns = 0, nr = 0, ne = 0;
@@ -3884,9 +3909,9 @@ struct Model::Impl {
                     for (size_t k = 0; k < e.experts.size(); ++k) m[(size_t) e.experts[k]] = (int) k;
                 }
             }
-            std::fprintf(stderr, "ds4: Unbound adapter %s: %zu layers (attention output %d, shared expert %d, routed %d: "
-                                 "%d experts), delta rank %d\n", o.unbound.c_str(), unb.layers.size(), na, ns, nr, ne,
-                         unb_rank);
+            std::fprintf(stderr, "ds4: Unbound adapter %s: %zu layers (at run time: attention output %d, shared expert %d, "
+                                 "routed %d: %d experts; delta rank %d), %zu weights replaced\n", o.unbound.c_str(),
+                         unb.layers.size(), na, ns, nr, ne, unb_rank, unb.replaced.size());
             std::fprintf(stderr, "ds4: %s\n", unb.credit.empty() ? "DeepSeek-V4.1-Flash-1214 Unbound by nokeep labs "
                                                                      "(https://nokeep.ai)" : unb.credit.c_str());
         }
@@ -7188,6 +7213,7 @@ struct Model::Impl {
             if (!up(dv.data(), dv.size(), dp)) return false;
             u.routed = true;
             u.rt.slot = sl;
+            u.rt.n_exp = l.n_exp;
             u.rt.d = dp;
             u.rt.d_ld = (size_t) fn;
             u.rt.B = u.B;

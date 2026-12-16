@@ -121,6 +121,7 @@ bool mixed_supported(const ExpertLayout& lay);   // a class layout the mixed ker
 struct UnbRouted {
     const int* ridx = nullptr;    // [T][8] the picks' experts
     const int* slot = nullptr;    // [n_exp]: the edited expert's row of d, -1 not edited
+    int n_exp = 0;                // (ridx values outside [0, n_exp) are no expert's)
     const float* d = nullptr;     // [64][d_ld]: norm-preserve scales of this member's FFN columns
     size_t d_ld = 0;
     const float* B = nullptr;     // [3][n_embd] orthonormal rows

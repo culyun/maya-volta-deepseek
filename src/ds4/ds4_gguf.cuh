@@ -104,7 +104,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s);
 struct UnbMap {
     const int* ridx = nullptr;
     const int* slot = nullptr;
-    int n_exp = 0;                           // (> 0: ridx values past it ignored)
+    int n_exp = 0;                           // (ridx values outside [0, n_exp): no expert's)
     const unsigned long long* plan = nullptr;
     const int* pos = nullptr;
     int r0 = 0, nrows = 0;
