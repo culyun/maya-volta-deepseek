@@ -115,6 +115,17 @@ struct MixedLayouts {
 };
 bool mixed_supported(const ExpertLayout& lay);   // a class layout the mixed kernels take
 
+/// (ds4 GGUF) the Unbound runtime adapter's routed part (src/ds4/ds4_unbound.hpp): for the picks whose expert
+/// slot[ridx[t * 8 + i]] >= 0, row t * 8 + i of h scaled by d + slot * d_ld (this member's FFN columns) before the down
+/// projection, and that pick's down output projected, y -= B^T diag(s) B y, before the combine.  ridx null: off.
+struct UnbRouted {
+    const int* ridx = nullptr;    // [T][8] the picks' experts
+    const int* slot = nullptr;    // [n_exp]: the edited expert's row of d, -1 not edited
+    const float* d = nullptr;     // [64][d_ld]: norm-preserve scales of this member's FFN columns
+    size_t d_ld = 0;
+    const float* B = nullptr;     // [3][n_embd] orthonormal rows
+    float s[3] = {0.0f, 0.0f, 0.0f};
+};
 struct MoeArgs {
     const unsigned long long* plan_ptr = nullptr;
     const float* plan_w = nullptr;
@@ -129,6 +140,7 @@ struct MoeArgs {
     MixedLayouts mix;     // (n > 0: the experts' layouts by class - lay is not used)
     int k = 8, n_embd = 4096, n_ff = 2048;
     float limit = 0.0f;   // 0: no clamp
+    UnbRouted unb;        // (ds4 GGUF: the Unbound adapter's routed picks; unb.ridx null: none)
 };
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
@@ -165,6 +177,7 @@ struct WinArgs {
     // part arrives while the device computes the experts); cpu_flag may be null (no CPU part)
     const unsigned* wait_ptr = nullptr;
     unsigned wait_val = 0;
+    UnbRouted unb;        // (ds4 GGUF: the Unbound adapter's routed picks; unb.ridx null: none)
 };
 bool win_experts(const WinArgs& a, cudaStream_t s);
 /// Whether the current device runs the several-activation kernels (win_experts; mv's ncol > 1): every device does

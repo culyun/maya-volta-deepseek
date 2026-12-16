@@ -163,6 +163,7 @@ void usage() {
                  "           [--ssd-cache GB|auto|off [--ssd-policy lru|lfu]]   (the in-place experts in a RAM store; opt-in)\n"
                  "           [--ablate DIRECTION.gguf|ADAPTER.gguf [--ablate-layer N] [--ablate-scale F]\n"
                  "            [--ablate-default on|off]]   (--serve: GEN ablate=0|1 per request)\n"
+                 "           [--unbound ADAPTER.gguf]   (the Unbound overlay on the weights as they run; MAYA_DS4_UNBOUND)\n"
                  "           (--ids I,J,... | @FILE [--images FILE] [--n N] [--dump-logits FILE] | --ppl FILE | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT)\n"
                  "maya-ds4 --pack <model>/maya-ds4 --pack-info [--expert-profile FILE]   the pack described: no GPU, no "
@@ -3963,6 +3964,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-logits") dump = val("--dump-logits");
         else if (a == "--ppl") ppl = val("--ppl");
         else if (a == "--ablate") o.ablate = val("--ablate");
+        else if (a == "--unbound") o.unbound = val("--unbound");   // (ds4_unbound.hpp: the Unbound adapter)
         else if (a == "--ablate-layer") o.ablate_layer = (int) num("--ablate-layer", 1, 4096, true);
         else if (a == "--ablate-scale") o.ablate_scale = (float) num("--ablate-scale", 1e-6, 1e6, false);
         else if (a == "--ablate-default") {   // on (as before: every pass) | off (loaded; GEN ablate=1 turns it on)

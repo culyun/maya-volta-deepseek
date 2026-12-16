@@ -74,6 +74,9 @@ struct Options {
     // whether a conversation projects the direction out until set_ablate() says otherwise (--ablate-default on|off;
     // the server loads the direction with off and turns it on per request, GEN ablate=1)
     bool ablate_default = true;
+    // the Unbound runtime adapter (ds4_unbound.hpp, --unbound FILE): nokeep labs' DeepSeek-V4.1-Flash-1214 Unbound
+    // overlay applied to the unedited weights as they run - every conversation, from load; empty: none
+    std::string unbound;
     // --parallel: conversations held at once (1-8), each its own state - its position, tokens, checkpoints, window rings,
     // the compressors' partial groups, the compressed KV and the index keys (a full context's each); 1: as before
     int seqs = 1;

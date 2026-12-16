@@ -21,6 +21,7 @@
 #include "ds4_borrow.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
+#include "ds4_unbound.hpp"
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
 #include "ds4_draft_placement.hpp"
@@ -700,6 +701,7 @@ struct Dev {
     x3::Mat d_proj;
     float* d_proj_norm = nullptr;
     cudaEvent_t ev_seed = nullptr;
+    float* ub_v = nullptr;    // the Unbound adapter's delta scratch: [rows][unb_rank]
     float* abl_r = nullptr;   // abliteration: the direction (unit, [dim]) every write of this device loses (or null)
     // threads / tensor parallelism: its group and its index in it, the group's all-reduces it took part in, xfer_put's
     // block counter, the hand-off to the next group (host-mapped: h | pre | topk | cand, then its flag), the window
@@ -769,6 +771,7 @@ struct Chunk {
              *h16 = nullptr, *eg_x16 = nullptr, *ext = nullptr, *w16 = nullptr, *emb = nullptr;
     size_t w16_elems = 0;
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *bounds = nullptr, *row_tok = nullptr, *pos = nullptr;
+    float* ub_v = nullptr;   // (the Unbound adapter's delta scratch: [Z][unb_rank])
     uint8_t* eg_rows = nullptr;
     int* bounds_pin = nullptr;   // pinned: the sort's bounds, read back
     // the CPU lane's experts streamed in: ring_n VRAM slots of ring_stride bytes in kParts parts, a batch a part,
@@ -900,6 +903,21 @@ struct Layer {
     // members than the heads split among evenly (head_members: 9, 7 or 6 over 64 heads), the first ones none: their
     // attention adds nothing to the sum
     int ah0 = 0, ahn = 0, og0 = 0, ogn = 0;
+    // the Unbound adapter (ds4_unbound.hpp) on this member's device - its edits of the layer's writers, each on the
+    // member's partial output before the group's sum: wo_b (attn), the shared expert's down (shared), the listed routed
+    // experts' downs (routed: rt, its ridx set at each call).  d_attn / wob_v and d_sh / sh_v at the member's first
+    // input column (rows wob_ld / sh_ld apart)
+    struct Unb {
+        bool attn = false, shared = false, routed = false;
+        const float* B = nullptr;
+        float sa[3] = {}, ss[3] = {};
+        bool proj_a = false, proj_s = false;
+        const float *d_attn = nullptr, *wob_u = nullptr, *wob_v = nullptr, *d_sh = nullptr, *sh_u = nullptr,
+                    *sh_v = nullptr;
+        size_t wob_ld = 0, sh_ld = 0;
+        int wob_r = 0, sh_r = 0;
+        x3::UnbRouted rt;
+    } ub;
     // the chunked prompt path: each expert's virtual slot (its VRAM slot, or n_slots + its place among the CPU lane's
     // experts, which a chunk streams in that order) - pinned on member 0, a device copy on each member
     int* vs_pin = nullptr;
@@ -1182,6 +1200,17 @@ struct Model::Impl {
     // conversation seq_point pointed the layers at last (a pass of one conversation goes by its setting)
     std::vector<uint8_t> abl_on;
     int sq_pt = 0;
+    // the Unbound adapter (--unbound / MAYA_DS4_UNBOUND, ds4_unbound.hpp): the file's edits on the host, each layer's
+    // index in it (-1: none), the CPU lane's map of each layer's edited experts (expert -> row of d_routed, -1), the
+    // largest delta rank (the v scratch's row)
+    unbound::Adapter unb;
+    std::vector<int> unb_of;
+    std::vector<std::vector<int>> unb_slot;
+    int unb_rank = 0;
+    const unbound::LayerEdit* unb_edit(const Layer& l) const {
+        if (l.mtp || l.il < 0 || l.il >= (int) unb_of.size() || unb_of[(size_t) l.il] < 0) return nullptr;
+        return &unb.layers[(size_t) unb_of[(size_t) l.il]];
+    }
     Pack pk;
     Geo g;
     std::vector<Dev> devs;
@@ -3828,6 +3857,39 @@ struct Model::Impl {
             }
             abl_on.assign((size_t) std::max(1, o.seqs), o.ablate_default ? 1 : 0);
         }
+        // the Unbound adapter: read once on the host; each member's slice goes to its device with its weights
+        // (load_dense: unb_put), the CPU lane's experts take it on the host (cpu_experts)
+        if (o.unbound.empty())
+            if (const char* v = std::getenv("MAYA_DS4_UNBOUND"); v != nullptr && *v != 0) o.unbound = v;
+        if (!o.unbound.empty() && !o.vision_only) {
+            if (!pk.gguf) {
+                err = "--unbound: a GGUF pack's (its weights are the unedited Unsloth quants the adapter was made for)";
+                return false;
+            }
+            if (!unbound::load(o.unbound, g.nl, g.dim, g.n_exp, g.ff, g.o_groups * g.o_lora, g.ff, unb, err)) return false;
+            unb_of.assign((size_t) g.nl, -1);
+            unb_slot.assign((size_t) g.nl, {});
+            int na = 0, ns = 0, nr = 0, ne = 0;
+            for (size_t i = 0; i < unb.layers.size(); ++i) {
+                const unbound::LayerEdit& e = unb.layers[i];
+                unb_of[(size_t) e.layer] = (int) i;
+                unb_rank = std::max({unb_rank, e.wob_rank, e.sh_rank});
+                na += e.attn();
+                ns += e.shared();
+                if (e.routed()) {
+                    ++nr;
+                    ne += (int) e.experts.size();
+                    std::vector<int>& m = unb_slot[(size_t) e.layer];
+                    m.assign((size_t) g.n_exp, -1);
+                    for (size_t k = 0; k < e.experts.size(); ++k) m[(size_t) e.experts[k]] = (int) k;
+                }
+            }
+            std::fprintf(stderr, "ds4: Unbound adapter %s: %zu layers (attention output %d, shared expert %d, routed %d: "
+                                 "%d experts), delta rank %d\n", o.unbound.c_str(), unb.layers.size(), na, ns, nr, ne,
+                         unb_rank);
+            std::fprintf(stderr, "ds4: %s\n", unb.credit.empty() ? "DeepSeek-V4.1-Flash-1214 Unbound by nokeep labs "
+                                                                     "(https://nokeep.ai)" : unb.credit.c_str());
+        }
         // (MAYA_DS4_Q8_BATCH / _SHARE: their lines now, at load; MAYA_DS4_Q8_CHECK=1: the batched rounding with sharing
         //  checked on every device first)
         if (pk.gguf) {
@@ -4563,6 +4625,7 @@ struct Model::Impl {
                       dalloc(d, d.glog, W * 1024, err) && dalloc(d, d.glog_a, 2 * W * 1024, err) &&
                       dalloc(d, d.rw, W * kPicks, err) &&
                       dalloc(d, d.ridx, W * kPicks, err) && dalloc(d, d.moe_out, W * D, err) &&
+                      (unb_rank == 0 || dalloc(d, d.ub_v, W * (size_t) unb_rank, err)) &&
                       dalloc(d, d.sg, W * g.ff, err) && dalloc(d, d.su, W * g.ff, err) && dalloc(d, d.sh, W * g.ff, err) &&
                       dalloc(d, d.sh_out, W * D, err) && dalloc(d, d.cpu_part, W * D, err) &&
                       dalloc(d, d.freqs_win, 64, err) && dalloc(d, d.freqs_comp, 64, err) &&
@@ -5414,6 +5477,7 @@ struct Model::Impl {
             put(c.glog, Z * 1024), put(c.ridx, Z * kPicks), put(c.rw, Z * kPicks), put(c.row_tok, Z * kPicks);
             put(c.pos, Z * kPicks), put(c.sg, Z * FF), put(c.su, Z * FF), put(c.sh16, Z * FF), put(c.h16, Z * FF);
             put(c.y, Z * D + 32);   // (+32: allreduce_dma's FP16 pieces in it)
+            put(c.ub_v, Z * (size_t) unb_rank);
             if (c.has_first) put(c.emb, Z * D);
             if (c.has_eg) put(c.eg_rows, Z * cols * (ehd + ehd / 32));
         }
@@ -6991,6 +7055,17 @@ struct Model::Impl {
                         sa.max_rows = rest;
                     }
                 }
+                // (the Unbound adapter: the set's rows of edited experts - row pos[t][i] - a of pick (t, i))
+                gg::UnbMap um;
+                if (l.ub.routed) {
+                    um.ridx = c.ridx;
+                    um.slot = l.ub.rt.slot;
+                    um.n_exp = l.n_exp;
+                    um.pos = c.pos;
+                    um.r0 = a;
+                    um.nrows = nrows;
+                    um.k = l.k_exp;
+                }
                 if (sa.lay.fmt == gg::kFmtMXFP4) {
                     if (sa.max_rows > 0)
                         gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st, c.x16);   // (c.x16: rows_f16 of c.x)
@@ -6998,6 +7073,7 @@ struct Model::Impl {
                         if (!fat_gate_up(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i], b[i + 1] - b[i], a, D, FF,
                                          d.st, err))
                             return false;
+                    if (l.ub.routed) gg::unb_scale_picks_f16(c.h16, (size_t) FF, T, um, l.ub.rt.d, l.ub.rt.d_ld, FF, d.st);
                     if (sa.max_rows > 0) gg::set_down(sa, c.h16, FF, c.y, D, d.st);
                     for (const int i : fat)
                         if (!fat_down(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i] - a, b[i + 1] - b[i], D, FF,
@@ -7005,8 +7081,10 @@ struct Model::Impl {
                             return false;
                 } else {
                     x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
+                    if (l.ub.routed) gg::unb_scale_picks_f16(c.h16, (size_t) FF, T, um, l.ub.rt.d, l.ub.rt.d_ld, FF, d.st);
                     x3::set_down(sa, c.h16, FF, c.y, D, d.st);
                 }
+                if (l.ub.routed) gg::unb_project_picks(c.y, (size_t) D, T, um, l.ub.rt.B, l.ub.rt.s, D, d.st);
                 if (dump_y != nullptr && (dump_y_layer < 0 || l.il == dump_y_layer)) {
                     std::vector<int> bb(b + i0, b + j + 1);
                     std::vector<uint16_t> hv((size_t) nrows * FF);
@@ -7031,6 +7109,90 @@ struct Model::Impl {
             i0 = j;
         }
         (void) err;
+        return true;
+    }
+
+    // the Unbound adapter's edits of member l (index mi of nm; its wo_b inputs part ha of na, its shared expert's from
+    // sr0 or part mi) onto its device, and the router's bias delta into its copy of the bias
+    bool unb_put(Dev& d, Layer& l, int nm, int mi, int na, int ha, int sr0, std::string& err) {
+        const unbound::LayerEdit* e = unb_edit(l);
+        if (e == nullptr) return true;
+        auto up = [&](const float* v, size_t n, const float*& out) -> bool {
+            float* p = nullptr;
+            if (!dalloc(d, p, n, err)) return false;
+            CK(cudaMemcpy(p, v, n * sizeof(float), cudaMemcpyHostToDevice));
+            out = p;
+            return true;
+        };
+        const std::string what = "--unbound: layer " + std::to_string(l.il) + ": ";
+        Layer::Unb& u = l.ub;
+        if (!up(e->B.data(), e->B.size(), u.B)) return false;
+        if (!e->gate_bias.empty()) {   // (the selection bias every member routes by: each its own copy)
+            if (l.gate_bias == nullptr) { err = what + "no router bias"; return false; }
+            std::vector<float> b((size_t) l.n_exp);
+            CK(cudaMemcpy(b.data(), l.gate_bias, b.size() * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < b.size(); ++i) b[i] += e->gate_bias[i];
+            CK(cudaMemcpy(l.gate_bias, b.data(), b.size() * 4, cudaMemcpyHostToDevice));
+        }
+        const int o_in = g.o_groups * g.o_lora;
+        if (e->attn() && l.ahn > 0) {   // (a member of no heads adds nothing to the sum: no edit either)
+            const int a0 = na > 1 ? ha * (o_in / na) : 0;
+            if (l.wo_b.k <= 0 || a0 + l.wo_b.k > o_in || a0 != l.og0 * g.o_lora || l.wo_b.k != l.ogn * g.o_lora) {
+                err = what + "wo_b's input range is not the member's wo_a groups'";
+                return false;
+            }
+            u.attn = true;
+            std::memcpy(u.sa, e->s_attn, sizeof u.sa);
+            u.proj_a = e->s_attn[0] != 0.0f || e->s_attn[1] != 0.0f || e->s_attn[2] != 0.0f;
+            if (!e->d_attn.empty() && !up(e->d_attn.data() + a0, (size_t) l.wo_b.k, u.d_attn)) return false;
+            if (!e->wob_u.empty()) {
+                // (V [r][o_in]: this member's columns of every row, packed [r][wo_b.k])
+                std::vector<float> v((size_t) e->wob_rank * l.wo_b.k);
+                for (int r = 0; r < e->wob_rank; ++r)
+                    std::memcpy(v.data() + (size_t) r * l.wo_b.k, e->wob_v.data() + (size_t) r * o_in + a0,
+                                (size_t) l.wo_b.k * 4);
+                if (!up(e->wob_u.data(), e->wob_u.size(), u.wob_u) || !up(v.data(), v.size(), u.wob_v)) return false;
+                u.wob_ld = (size_t) l.wo_b.k;
+                u.wob_r = e->wob_rank;
+            }
+        }
+        if (e->shared()) {
+            const int sk = l.s2.k, s0 = sr0 >= 0 ? sr0 : nm > 1 ? mi * sk : 0;
+            if (sk <= 0 || s0 + sk > g.ff) { err = what + "the shared expert's input range"; return false; }
+            u.shared = true;
+            std::memcpy(u.ss, e->s_shared, sizeof u.ss);
+            u.proj_s = e->s_shared[0] != 0.0f || e->s_shared[1] != 0.0f || e->s_shared[2] != 0.0f;
+            if (!e->d_shared.empty() && !up(e->d_shared.data() + s0, (size_t) sk, u.d_sh)) return false;
+            if (!e->sh_u.empty()) {
+                std::vector<float> v((size_t) e->sh_rank * sk);
+                for (int r = 0; r < e->sh_rank; ++r)
+                    std::memcpy(v.data() + (size_t) r * sk, e->sh_v.data() + (size_t) r * g.ff + s0, (size_t) sk * 4);
+                if (!up(e->sh_u.data(), e->sh_u.size(), u.sh_u) || !up(v.data(), v.size(), u.sh_v)) return false;
+                u.sh_ld = (size_t) sk;
+                u.sh_r = e->sh_rank;
+            }
+        }
+        if (e->routed()) {
+            // (each member's experts hold its FF band [ff0, ff0 + ffn): d_routed's columns of it, [64][ffn])
+            const int f0 = l.ff0, fn = l.ffn > 0 ? l.ffn : g.ff, ne = (int) e->experts.size();
+            if (f0 < 0 || f0 + fn > g.ff) { err = what + "the routed experts' FF band"; return false; }
+            std::vector<float> dv((size_t) ne * fn, 1.0f);
+            if (!e->d_routed.empty())
+                for (int k = 0; k < ne; ++k)
+                    std::memcpy(dv.data() + (size_t) k * fn, e->d_routed.data() + (size_t) k * g.ff + f0, (size_t) fn * 4);
+            const std::vector<int>& m = unb_slot[(size_t) l.il];
+            int* sl = nullptr;
+            if (!dalloc(d, sl, m.size(), err)) return false;
+            CK(cudaMemcpy(sl, m.data(), m.size() * 4, cudaMemcpyHostToDevice));
+            const float* dp = nullptr;
+            if (!up(dv.data(), dv.size(), dp)) return false;
+            u.routed = true;
+            u.rt.slot = sl;
+            u.rt.d = dp;
+            u.rt.d_ld = (size_t) fn;
+            u.rt.B = u.B;
+            std::memcpy(u.rt.s, e->s_routed, sizeof u.rt.s);
+        }
         return true;
     }
 
@@ -7082,6 +7244,7 @@ struct Model::Impl {
                       mat(d, P + "ffn.shared_experts.w2", l.s2, err, &sp, mi, nm, false, l.il % nm, sr0, l.ffn) &&
                       mat(d, P + "ffn.shared_experts.w3", l.s3, err, &sp, mi, nm, true, l.il % nm, sr0, l.ffn);
             if (!ok) return false;
+            if (!unb_put(d, l, nm, mi, na, ha, sr0, err)) return false;
             // (decode's shared expert runs with the routed experts' FF as its rows' stride: the same width a member)
             if (nm > 1 && tp_uneven && (l.s1.n != l.ffn || l.s3.n != l.ffn || l.s2.k != l.ffn)) {
                 err = "layer " + std::to_string(l.il) + ": the shared expert's part (" + std::to_string(l.s1.n) +
@@ -11428,6 +11591,48 @@ struct Model::Impl {
     // them, exact integer sums a block; every CPU tier the same bits): each token's input quantized once, whatever
     // number of entries take it, and each job its band of h straight into the down's int8 input.
     // (ord: the order the entries are computed in - their slots, so the sums, stay the same; null: as they are)
+    // the Unbound adapter on the CPU lane (whole experts, on the host): an edited expert's h scale row [n_ff] (null: not
+    // edited), its slots' h rows in c_xhd scaled, its slots' outputs in c_yd projected.  (DS4_LANE_PARITY's rows a
+    // member each: not covered - said once)
+    const float* unb_hrow(const Layer& l, int e) const {
+        const unbound::LayerEdit* u = unb_edit(l);
+        if (u == nullptr || !u->routed() || u->d_routed.empty() || e < 0 || e >= l.n_exp) return nullptr;
+        const int k = unb_slot[(size_t) l.il][(size_t) e];
+        return k < 0 ? nullptr : u->d_routed.data() + (size_t) k * g.ff;
+    }
+    void unb_host_h(const Layer& l, const std::vector<Ent>& ents, int FF) {
+        if (unb_edit(l) == nullptr || FF != g.ff) return;
+        for (const Ent& en : ents)
+            if (const float* d = unb_hrow(l, en.e))
+                for (int i = 0; i < en.n; ++i) {
+                    float* h = c_xhd.data() + (size_t) (en.slot0 + i) * FF;
+                    for (int c = 0; c < FF; ++c) h[c] *= d[c];
+                }
+    }
+    void unb_host_y(const Layer& l, const std::vector<Ent>& ents) {
+        const unbound::LayerEdit* u = unb_edit(l);
+        if (u == nullptr || !u->routed()) return;
+        if (lane_par && lane_par_layer(l)) {
+            static bool said = false;
+            if (!said) std::fprintf(stderr, "ds4: WARNING - the Unbound adapter does not cover DS4_LANE_PARITY's CPU lane\n");
+            said = true;
+            return;
+        }
+        const int E = g.dim;
+        const float* B = u->B.data();
+        for (const Ent& en : ents) {
+            if (en.e < 0 || en.e >= l.n_exp || unb_slot[(size_t) l.il][(size_t) en.e] < 0) continue;
+            for (int i = 0; i < en.n; ++i) {
+                float* y = c_yd.data() + (size_t) (en.slot0 + i) * E;
+                double c[3] = {0.0, 0.0, 0.0};
+                for (int j = 0; j < 3; ++j)
+                    for (int e = 0; e < E; ++e) c[j] += (double) B[(size_t) j * E + e] * y[e];
+                for (int j = 0; j < 3; ++j) c[j] *= u->s_routed[j];
+                for (int e = 0; e < E; ++e)
+                    y[e] -= (float) (c[0] * B[e] + c[1] * B[(size_t) E + e] + c[2] * B[(size_t) 2 * E + e]);
+            }
+        }
+    }
     void cpu_experts_mx(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord) {
         if (lane_par_layer(l)) return cpu_experts_par(l, x, ents, ldx, ord);   // (DS4_LANE_PARITY: the device's bits)
         const bool mx_gu = gg::expert_type(l.lay, 0) == gg::kTypeMXFP4, mx_d = gg::expert_type(l.lay, 2) == gg::kTypeMXFP4;
@@ -11486,6 +11691,7 @@ struct Model::Impl {
                 // (part X's rows, from where they are: a copy's part on node X, or the file's)
                 gg::mx_rows(ent_part(l, en, 0, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, gp);
                 gg::mx_rows(ent_part(l, en, 1, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, up);
+                const float* ud = unb_hrow(l, en.e);   // (the Unbound adapter's scales of an edited expert's h)
                 for (int i = 0; i < en.n; ++i) {
                     float* h = band_q ? yg[i] : c_xhd.data() + (size_t) (en.slot0 + i) * FF + r0;
                     for (int r = r0; r < r1; ++r) {
@@ -11495,6 +11701,7 @@ struct Model::Impl {
                             uv = std::min(std::max(uv, -lim), lim);
                         }
                         h[r - r0] = gv / (1.0f + std::exp(-gv)) * uv;
+                        if (ud != nullptr) h[r - r0] *= ud[r];
                     }
                     if (band_q) gg::mx_quant_blocks(h, r0 / 32, r1 / 32, hq + (size_t) (en.slot0 + i) * ha, FF);
                 }
@@ -11713,6 +11920,7 @@ struct Model::Impl {
                                    r0 - X * FFh, r1 - X * FFh, lim);
             };
         run_nodes(ne * GB, f);
+        unb_host_h(l, ents, FF);
         for (const Ent& en : ents)
             for (int i = 0; i < en.n; ++i)
                 gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
@@ -11810,6 +12018,7 @@ struct Model::Impl {
                     }
             };
         run_nodes(ne * GB, f);
+        unb_host_h(l, ents, FF);
         for (const Ent& en : ents)
             for (int i = 0; i < en.n; ++i) {
                 const float* h = c_xhd.data() + (size_t) (en.slot0 + i) * FF;
@@ -11991,7 +12200,11 @@ struct Model::Impl {
             for (const Ent& en : ents) cpu_rows += en.n;
         }
         if (l.packed_host) return cpu_experts_packed(l, x, ents, ldx, ord);
-        if (l.lay.fmt == gg::kFmtMXFP4) return cpu_experts_mx(l, x, ents, ldx, ord);
+        if (l.lay.fmt == gg::kFmtMXFP4) {
+            cpu_experts_mx(l, x, ents, ldx, ord);
+            unb_host_y(l, ents);   // (the Unbound adapter: the edited experts' outputs projected)
+            return;
+        }
         const int E = g.dim, FF = g.ff;
         Exl3Lane& c = lane_x;
         c.E = E;
@@ -17331,7 +17544,27 @@ struct Model::Impl {
     }
     // the shared expert's swiglu on d.sg / d.su (rows of FF) and its down GEMV into d.sh_out: DS4_DECODE_TRIM 1 rounds
     // the swiglu's output to int8 where it is made, for the GEMV (swiglu_q8, PreQ8); else as before
+    // the Unbound adapter around one writer (ds4_unbound.hpp): before it, v = V x (x unscaled) and x's columns scaled by
+    // d; after it, y = P y + U v - the member's partial rows, before the group's sum
+    void unb_pre(const float* dsc, const float* V, size_t ldv, int r, float* x, size_t ldx, int n, int T, float* v,
+                 cudaStream_t s) {
+        if (V != nullptr) gg::unb_lora_v(x, ldx, T, V, ldv, n, r, v, s);
+        if (dsc != nullptr) gg::unb_scale_cols(x, ldx, T, dsc, n, s);
+    }
+    void unb_post(const float* B, const float* sv, bool proj, const float* U, int r, float* y, size_t ldy, int T,
+                  const float* v, cudaStream_t s) {
+        if (proj) gg::unb_project_rows(y, ldy, T, B, sv, g.dim, s);
+        if (U != nullptr) gg::unb_lora_u(y, ldy, T, U, v, g.dim, r, s);
+    }
     bool shared_down(Dev& d, const Layer& l, int T, int FF, std::string& err) {
+        if (l.ub.shared) {   // (the Unbound adapter: h's delta and scale between the SwiGLU and s2, s2's output projected)
+            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, d.st);
+            unb_pre(l.ub.d_sh, l.ub.sh_v, l.ub.sh_ld, l.ub.sh_r, d.sh, (size_t) FF, l.s2.k, T, d.ub_v, d.st);
+            x3::MvJob j = job(l.s2, d.sh, d.sh_out, T, FF, g.dim);
+            if (!mv_n(d, &j, 1, err, nullptr)) return false;
+            unb_post(l.ub.B, l.ub.ss, l.ub.proj_s, l.ub.sh_u, l.ub.sh_r, d.sh_out, (size_t) g.dim, T, d.ub_v, d.st);
+            return true;
+        }
         const bool q8 = (decode_trim & 1) && FF % 32 == 0 && T <= kWin && d.shq8 != nullptr;
         gg::PreQ8 pq;
         if (q8) {
@@ -19343,8 +19576,13 @@ struct Model::Impl {
                 if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
                           OG * g.o_lora, 0.0f, err))
                     return false;
+            const size_t ok_ = (size_t) OG * g.o_lora;
+            if (l.ub.attn) unb_pre(l.ub.d_attn, l.ub.wob_v, l.ub.wob_ld, l.ub.wob_r, c.oa, ok_, (int) ok_, na, c.ub_v, s);
             x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
             if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+            if (l.ub.attn)
+                unb_post(l.ub.B, l.ub.sa, l.ub.proj_a, l.ub.wob_u, l.ub.wob_r, c.acc + (size_t) a0 * D, (size_t) D, na,
+                         c.ub_v, s);
             prof_mark(d, 1);
             if (slab_ar) {
                 CK(cudaEventRecord(c.ar_go, s));
@@ -19382,8 +19620,10 @@ struct Model::Impl {
         if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, err) || !gemm(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, err))
             return false;
         swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
+        if (l.ub.shared) unb_pre(l.ub.d_sh, l.ub.sh_v, l.ub.sh_ld, l.ub.sh_r, c.sg, (size_t) FF, l.s2.k, T, c.ub_v, s);
         x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
+        if (l.ub.shared) unb_post(l.ub.B, l.ub.ss, l.ub.proj_s, l.ub.sh_u, l.ub.sh_r, c.acc, (size_t) D, T, c.ub_v, s);
         const bool xsum = c.acc64 != nullptr && chunk_par();   // (moe_combine_x's: from 0 each layer)
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
         prof_mark(d, 2);
@@ -23242,7 +23482,10 @@ struct Model::Impl {
             for (int gi = 0; gi < OG; ++gi)
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
-            if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
+            const size_t ok_ = (size_t) OG * g.o_lora;
+            if (l.ub.attn) unb_pre(l.ub.d_attn, l.ub.wob_v, l.ub.wob_ld, l.ub.wob_r, d.oa, ok_, (int) ok_, T, d.ub_v, s);
+            if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, ok_, D)}, err)) return false;
+            if (l.ub.attn) unb_post(l.ub.B, l.ub.sa, l.ub.proj_a, l.ub.wob_u, l.ub.wob_r, d.ao, (size_t) D, T, d.ub_v, s);
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         // The exchange layout must agree on every member. The side stream and ablation
         // still require the materialized sum. These tests are common to the whole group.
@@ -23394,6 +23637,10 @@ struct Model::Impl {
                 ma.n_embd = D;
                 ma.n_ff = FF;
                 ma.limit = g.lim;
+                if (l.ub.routed) {   // (the Unbound adapter's edited experts: gg::moe_down's)
+                    ma.unb = l.ub.rt;
+                    ma.unb.ridx = d.ridx;
+                }
                 const bool mx = lay.fmt == gg::kFmtMXFP4;
                 if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
                 else x3::moe_gate_up(ma, d.x, d.xg, s);
@@ -23482,6 +23729,10 @@ struct Model::Impl {
                 wa.n_embd = D;
                 wa.n_ff = FF;
                 wa.limit = g.lim;
+                if (l.ub.routed) {   // (the Unbound adapter's edited experts: gg::win_experts')
+                    wa.unb = l.ub.rt;
+                    wa.unb.ridx = d.ridx;
+                }
                 if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;

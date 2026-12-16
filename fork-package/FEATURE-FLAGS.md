@@ -33,6 +33,14 @@ process. Each kernel gives the same bits as the one it replaces. Gains are what 
 `MAYA_DS4_RESIDENT_*`, `MAYA_DS4_AR_BLOCKS` and `MAYA_DS4_COMBINE_THREADS` are read by the engine under these names since
 14 December; before, only their `STRATA_` names were, and the server set those.
 
+## Added 16 December 2026: the Unbound runtime adapter
+
+Off unless given. It has not been run on GPUs yet: see `tools/unbound/README.md`.
+
+| Setting | Meaning | Default | In use |
+|---|---|---|---|
+| `--unbound FILE` (`MAYA_DS4_UNBOUND`) | Applies nokeep labs' DeepSeek-V4.1-Flash-1214 Unbound v2 overlay to the unedited GGUF weights as the model runs, for every conversation. `FILE` is the adapter `tools/unbound/make_adapter.py` writes. GGUF packs only. | unset | unset |
+
 ## Added 15 December 2026
 
 The flat-row guard is the one setting on by default; the rest are test switches. The README's "Stray tokens in

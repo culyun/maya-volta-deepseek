@@ -97,6 +97,34 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
 bool win_experts(const x3::WinArgs& a, cudaStream_t s);
+/// The Unbound runtime adapter's kernels (ds4_unbound.hpp; each linear, so a member's partial rows take it exactly).
+/// UnbMap: which picks (t, i) of a [T][k] routing are an edited expert's (slot[ridx[t * 8 + i]] >= 0) and their rows -
+/// row t * 8 + i (plan given: only where plan[t * 8 + i] != 0, an expert on the device), or (pos given: a prompt
+/// chunk's sorted rows) pos[t * 8 + i] - r0 when inside [0, nrows).
+struct UnbMap {
+    const int* ridx = nullptr;
+    const int* slot = nullptr;
+    int n_exp = 0;                           // (> 0: ridx values past it ignored)
+    const unsigned long long* plan = nullptr;
+    const int* pos = nullptr;
+    int r0 = 0, nrows = 0;
+    int k = 8;
+};
+/// the picks' rows of y (ld apart): y -= B^T diag(s) B y (B [3][dim] orthonormal rows)
+void unb_project_picks(float* y, size_t ld, int T, const UnbMap& m, const float* B, const float s[3], int dim,
+                       cudaStream_t st);
+/// the picks' rows of h (ld apart): h[c] *= d[slot * dld + c], c < n
+void unb_scale_picks(float* h, size_t ld, int T, const UnbMap& m, const float* d, size_t dld, int n, cudaStream_t st);
+void unb_scale_picks_f16(uint16_t* h, size_t ld, int T, const UnbMap& m, const float* d, size_t dld, int n,
+                         cudaStream_t st);
+/// T rows of y (ld apart): y -= B^T diag(s) B y
+void unb_project_rows(float* y, size_t ld, int T, const float* B, const float s[3], int dim, cudaStream_t st);
+/// T rows of x (ld apart): x[c] *= d[c], c < n
+void unb_scale_cols(float* x, size_t ld, int T, const float* d, int n, cudaStream_t st);
+/// v [T][rank] = x [T][n] V^T (V's rows ldv apart: a member passes V at its first column)
+void unb_lora_v(const float* x, size_t ldx, int T, const float* V, size_t ldv, int n, int rank, float* v, cudaStream_t st);
+/// y [T][dim] += v U^T (U [dim][rank])
+void unb_lora_u(float* y, size_t ldy, int T, const float* U, const float* v, int dim, int rank, cudaStream_t st);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s, const uint16_t* x16 = nullptr);   // (x16: x's rows_f16, ldx apart - the low-bit tiles read it)
 void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s);

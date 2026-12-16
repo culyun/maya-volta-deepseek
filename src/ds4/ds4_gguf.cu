@@ -2172,6 +2172,163 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
     check("moe_gate_up");
 }
 
+// ---- the Unbound runtime adapter (ds4_unbound.hpp): kernels on a member's partial rows - each linear, so exact on a
+//      partial sum as on the whole one
+namespace {
+__device__ __forceinline__ float unb_wsum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+// the block's row y [dim] against B's three rows: c[j] = B_j . y (blockDim a multiple of 32, at most 1024)
+__device__ void unb_dots(const float* __restrict__ y, const float* __restrict__ B, int dim, float c[3]) {
+    __shared__ float sh[3][32];
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    for (int e = threadIdx.x; e < dim; e += blockDim.x) {
+        const float v = y[e];
+        a0 += B[e] * v;
+        a1 += B[dim + e] * v;
+        a2 += B[2 * dim + e] * v;
+    }
+    a0 = unb_wsum(a0);
+    a1 = unb_wsum(a1);
+    a2 = unb_wsum(a2);
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, nw = (int) (blockDim.x >> 5);
+    if (l == 0) { sh[0][w] = a0; sh[1][w] = a1; sh[2][w] = a2; }
+    __syncthreads();
+    if (w == 0) {
+        float b0 = l < nw ? sh[0][l] : 0.0f, b1 = l < nw ? sh[1][l] : 0.0f, b2 = l < nw ? sh[2][l] : 0.0f;
+        b0 = unb_wsum(b0);
+        b1 = unb_wsum(b1);
+        b2 = unb_wsum(b2);
+        __syncwarp();
+        if (l == 0) { sh[0][0] = b0; sh[1][0] = b1; sh[2][0] = b2; }
+    }
+    __syncthreads();
+    c[0] = sh[0][0];
+    c[1] = sh[1][0];
+    c[2] = sh[2][0];
+}
+// y -= B^T diag(s) B y
+__device__ void unb_project(float* __restrict__ y, const float* __restrict__ B, float s0, float s1, float s2, int dim) {
+    float c[3];
+    unb_dots(y, B, dim, c);
+    const float k0 = s0 * c[0], k1 = s1 * c[1], k2 = s2 * c[2];
+    for (int e = threadIdx.x; e < dim; e += blockDim.x) y[e] -= B[e] * k0 + B[dim + e] * k1 + B[2 * dim + e] * k2;
+}
+// pick (t, i)'s row, or -1 (not an edited expert's, not on the device, outside the rows given); sl its slot
+__device__ __forceinline__ int unb_row(const UnbMap& m, int t, int i, int& sl) {
+    const int e = t * 8 + i;
+    const int x = m.ridx[e];
+    sl = x >= 0 && (m.n_exp <= 0 || x < m.n_exp) ? m.slot[x] : -1;
+    if (sl < 0) return -1;
+    if (m.pos != nullptr) {
+        const int r = m.pos[e] - m.r0;
+        return r >= 0 && r < m.nrows ? r : -1;
+    }
+    if (m.plan != nullptr && m.plan[e] == 0ull) return -1;
+    return e;
+}
+__global__ void __launch_bounds__(256) unb_project_picks_kernel(float* y, size_t ld, const UnbMap m, const float* B,
+                                                                float s0, float s1, float s2, int dim) {
+    int sl;
+    const int r = unb_row(m, blockIdx.y, blockIdx.x, sl);
+    if (r < 0) return;
+    unb_project(y + (size_t) r * ld, B, s0, s1, s2, dim);
+}
+template <typename V>
+__device__ __forceinline__ void unb_mul(V& x, float d) { x *= d; }
+template <>
+__device__ __forceinline__ void unb_mul<uint16_t>(uint16_t& x, float d) {
+    x = __half_as_ushort(__float2half(__half2float(__ushort_as_half(x)) * d));
+}
+template <typename V>
+__global__ void __launch_bounds__(256) unb_scale_picks_kernel(V* h, size_t ld, const UnbMap m, const float* d, size_t dld,
+                                                              int n) {
+    int sl;
+    const int r = unb_row(m, blockIdx.y, blockIdx.x, sl);
+    if (r < 0) return;
+    V* row = h + (size_t) r * ld;
+    const float* dr = d + (size_t) sl * dld;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) unb_mul(row[c], dr[c]);
+}
+__global__ void __launch_bounds__(256) unb_project_rows_kernel(float* y, size_t ld, const float* B, float s0, float s1,
+                                                               float s2, int dim) {
+    unb_project(y + (size_t) blockIdx.x * ld, B, s0, s1, s2, dim);
+}
+template <typename V>
+__global__ void __launch_bounds__(256) unb_scale_cols_kernel(V* x, size_t ld, const float* d, int n) {
+    V* row = x + (size_t) blockIdx.x * ld;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) unb_mul(row[c], d[c]);
+}
+// v[t][r] = V[r] . x[t] over this member's n columns (V's rows ldv apart, already at the member's first column)
+__global__ void __launch_bounds__(256) unb_lora_v_kernel(const float* x, size_t ldx, const float* V, size_t ldv, int n,
+                                                         int rank, float* v) {
+    __shared__ float sh[32];
+    const int r = blockIdx.x, t = blockIdx.y;
+    const float* xr = x + (size_t) t * ldx;
+    const float* vr = V + (size_t) r * ldv;
+    float a = 0.0f;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) a += vr[c] * xr[c];
+    a = unb_wsum(a);
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, nw = (int) (blockDim.x >> 5);
+    if (l == 0) sh[w] = a;
+    __syncthreads();
+    if (w == 0) {
+        float b = l < nw ? sh[l] : 0.0f;
+        b = unb_wsum(b);
+        if (l == 0) v[(size_t) t * rank + r] = b;
+    }
+}
+// y[t][e] += U[e] . v[t] (U [dim][rank])
+__global__ void __launch_bounds__(256) unb_lora_u_kernel(float* y, size_t ldy, const float* U, const float* v, int dim,
+                                                         int rank) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (e >= dim) return;
+    const float* ur = U + (size_t) e * rank;
+    const float* vt = v + (size_t) t * rank;
+    float a = 0.0f;
+    for (int r = 0; r < rank; ++r) a += ur[r] * vt[r];
+    y[(size_t) t * ldy + e] += a;
+}
+}  // namespace
+
+void unb_project_picks(float* y, size_t ld, int T, const UnbMap& m, const float* B, const float s[3], int dim,
+                       cudaStream_t st) {
+    if (T <= 0 || m.k <= 0) return;
+    unb_project_picks_kernel<<<dim3((unsigned) m.k, (unsigned) T), 256, 0, st>>>(y, ld, m, B, s[0], s[1], s[2], dim);
+}
+void unb_scale_picks(float* h, size_t ld, int T, const UnbMap& m, const float* d, size_t dld, int n, cudaStream_t st) {
+    if (T <= 0 || m.k <= 0 || d == nullptr) return;
+    unb_scale_picks_kernel<float><<<dim3((unsigned) m.k, (unsigned) T), 256, 0, st>>>(h, ld, m, d, dld, n);
+}
+void unb_scale_picks_f16(uint16_t* h, size_t ld, int T, const UnbMap& m, const float* d, size_t dld, int n,
+                         cudaStream_t st) {
+    if (T <= 0 || m.k <= 0 || d == nullptr) return;
+    unb_scale_picks_kernel<uint16_t><<<dim3((unsigned) m.k, (unsigned) T), 256, 0, st>>>(h, ld, m, d, dld, n);
+}
+void unb_project_rows(float* y, size_t ld, int T, const float* B, const float s[3], int dim, cudaStream_t st) {
+    if (T > 0) unb_project_rows_kernel<<<(unsigned) T, 256, 0, st>>>(y, ld, B, s[0], s[1], s[2], dim);
+}
+void unb_scale_cols(float* x, size_t ld, int T, const float* d, int n, cudaStream_t st) {
+    if (T > 0 && d != nullptr && n > 0) unb_scale_cols_kernel<float><<<(unsigned) T, 256, 0, st>>>(x, ld, d, n);
+}
+void unb_lora_v(const float* x, size_t ldx, int T, const float* V, size_t ldv, int n, int rank, float* v, cudaStream_t st) {
+    if (T > 0 && rank > 0) unb_lora_v_kernel<<<dim3((unsigned) rank, (unsigned) T), 256, 0, st>>>(x, ldx, V, ldv, n, rank, v);
+}
+void unb_lora_u(float* y, size_t ldy, int T, const float* U, const float* v, int dim, int rank, cudaStream_t st) {
+    if (T > 0 && rank > 0)
+        unb_lora_u_kernel<<<dim3((unsigned) ((dim + 255) / 256), (unsigned) T), 256, 0, st>>>(y, ldy, U, v, dim, rank);
+}
+// the routed picks' part of a MoeArgs / WinArgs (x3::UnbRouted; ridx null: nothing)
+static UnbMap unb_map(const x3::UnbRouted& u, const unsigned long long* plan, int k) {
+    UnbMap m;
+    m.ridx = u.ridx;
+    m.slot = u.slot;
+    m.plan = plan;
+    m.k = k;
+    return m;
+}
+
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
     if (!mx_geometry("moe_down", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
@@ -2183,6 +2340,9 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     m.hq = sc->hq;
     m.hd = sc->hd;
     const bool mx = mx_role(a.lay, false);
+    if (a.unb.ridx != nullptr)   // (the Unbound adapter: the edited experts' inputs scaled by their columns' d)
+        unb_scale_picks(const_cast<float*>(h), (size_t) a.n_ff, 1, unb_map(a.unb, a.plan_ptr, a.k), a.unb.d, a.unb.d_ld,
+                        a.n_ff, s);
     (mx ? q8_quant : iq_act_quant)(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
     if (!mx) {   // a low-bit down: ds4_iq's, then the same combine
         iq::Args ia;
@@ -2195,6 +2355,8 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     } else {
         launch_groups<DownK>(m, a.n_embd, a.k, 1, s);
     }
+    if (a.unb.ridx != nullptr)   // (... and their outputs projected)
+        unb_project_picks(sc->part, (size_t) a.n_embd, 1, unb_map(a.unb, a.plan_ptr, a.k), a.unb.B, a.unb.s, a.n_embd, s);
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
     c.plan_w = a.plan_w;
@@ -2262,9 +2424,13 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
     else iq::gate_up(ia, groups, a.T, s);
     // (rows of picks not on the device: unused)
+    if (a.unb.ridx != nullptr)   // (the Unbound adapter: the edited experts' inputs scaled by their columns' d)
+        unb_scale_picks(a.h, (size_t) a.n_ff, a.T, unb_map(a.unb, a.plan_ptr, a.k), a.unb.d, a.unb.d_ld, a.n_ff, s);
     (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
     else iq::down(ia, groups, a.T, s);
+    if (a.unb.ridx != nullptr)   // (... and their outputs projected)
+        unb_project_picks(a.part, (size_t) a.n_embd, a.T, unb_map(a.unb, a.plan_ptr, a.k), a.unb.B, a.unb.s, a.n_embd, s);
 #ifdef MX_TRACE
     static int mx_tick = 0;
     if (++mx_tick % 64 == 0) mx_trace_dump();
