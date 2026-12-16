@@ -18312,7 +18312,7 @@ struct Model::Impl {
     }
     // (tests) DS4_FLAT_TRACE=<p>: after a verify's picks, every row of its window through logprob_rows, and a line on
     // stderr when a kept row's top token is below p (a row gone flat: the window's tokens, the verdict, each row's top).
-    // MAYA_DS4_FLAT_GUARD=<p> (DS4_FLAT_GUARD; off by default): the same check, and a kept row below p is not used - the
+    // MAYA_DS4_FLAT_GUARD=<p> (DS4_FLAT_GUARD; 0.1 by default, 0: off): the same check, and a kept row below p is not used - the
     // verdict keeps the tokens of the rows before it, the state goes back to them and the conversation's next round
     // computes that row as a plain step (take_flat_redo).  2026-12-15: a verify window's row now and then came out flat
     // after a fresh prompt (top token ~2-4%, the same junk tail: 'alc', 'ALSE', '旬') where a step and the prompt path
@@ -18332,12 +18332,15 @@ struct Model::Impl {
     }
     static float flat_guard_p() {
         static const float p = [] {
+            // on by default at 0.1 (README, "Stray tokens"); MAYA_DS4_FLAT_GUARD=0: off
             const char* e = ds4_env("DS4_FLAT_GUARD");
-            const float x = e != nullptr ? (float) std::atof(e) : 0.0f;
+            const float x = e != nullptr ? (float) std::atof(e) : 0.1f;
             const float v = std::isfinite(x) && x > 0.0f ? std::min(x, 0.5f) : 0.0f;
             if (v > 0.0f)
                 std::fprintf(stderr, "ds4: DS4_FLAT_GUARD=%.3g: a verify's kept row whose top token is below that is "
                                      "computed again as a step\n", v);
+            else
+                std::fprintf(stderr, "ds4: DS4_FLAT_GUARD=0: the flat-row guard off\n");
             return v;
         }();
         return p;
@@ -18396,7 +18399,7 @@ struct Model::Impl {
     // (tests) the bound conversation's state into `path`: "DS4S", pos (int64), then records - kind (int32: 'W' a trunk
     // layer member's window ring, 'K' / 'S' its compressor's kv / score state, 'C' / 'I' a source's compressed KV / index
     // key rows), index (layer or source), device, rows, row bytes (int32 x2, int64 x2), the bytes.  Ring: g.win slots
-    // (position p at p % win); C / I: the pos / ratio rows written so far.  tools: the job's state_diff.py
+    // (position p at p % win); C / I: the pos / ratio rows written so far.  tools/ds4/state_diff.py
     bool dump_state(const std::string& path, std::string& err) {
         for (Dev& d : devs) {
             cudaSetDevice(d.id);

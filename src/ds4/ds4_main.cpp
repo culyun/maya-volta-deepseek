@@ -4235,7 +4235,7 @@ int main(int argc, char** argv) {
     if (prof_prompt) cudaProfilerStop();
     std::fprintf(stderr, "prompt: %zu tokens in %.0f ms (%.2f tok/s, windows of %d)\n", ids.size(), t1 - t0,
                  1000.0 * (double) ids.size() / (t1 - t0), window);
-    if (const char* sd = std::getenv("DS4_STATE_DUMP_END")) {   // (tests) the state after the ids, for state_diff.py
+    if (const char* sd = std::getenv("DS4_STATE_DUMP_END")) {   // (tests) the state after the ids, for tools/ds4/state_diff.py
         std::string e;
         if (!m.dump_state(sd, e)) std::fprintf(stderr, "maya-ds4: state dump: %s\n", e.c_str());
         else std::fprintf(stderr, "maya-ds4: state dump %s at position %zu\n", sd, ids.size());

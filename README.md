@@ -30,7 +30,9 @@ The fixed engine did not stall in 12 starts; the one before it stalled in 2 of 3
 
 ## DeepSeek-V4.1-Flash-1214 (15 December 2026)
 
-DeepSeek's 1214 RL checkpoint runs on this checkpoint's engine with no engine change. Unsloth's
+DeepSeek's 1214 RL checkpoint runs on this checkpoint's engine with no engine change (but see
+[Stray tokens in code](#stray-tokens-in-code-the-flat-row-guard-15-december-2026) below: the engine has since gained a
+guard against an engine fault that showed up with 1214). Unsloth's
 [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) uses the 1017 recipe: the same tensor
 names, shapes and types, 156.88 GB of routed experts and a Q5_K Engram table, so it takes the same VRAM / RAM split.
 Every weight changed, though, so the drafter and vision tower must be rebuilt from 1214 files:
@@ -65,6 +67,56 @@ read, and its experts need about 31 GB more RAM.
 `drafter_pack.py --requant` now turns off transparent huge pages for itself and keeps its threads busy: beside a
 running engine the requant was on course for over three hours, nearly all of it in the kernel compacting memory; it now takes
 about six minutes with `--jobs 20`, with the same output bytes.
+
+## Stray tokens in code: the flat-row guard (15 December 2026)
+
+**What it looked like.** With 1214, code answers now and then contained a stray token: a Chinese character (`旬`,
+`般若`) or a fragment such as `alc`, `ALSE`, `oplastic`. It usually appeared where a number was due after `5, `
+inside lists like `iv(2, 5), iv(7, 9)`. The model typically noticed and corrected itself a token or two later.
+
+**What it is.** It is a fault in the engine, not something in the 1214 weights. With DSpark, the full model checks a
+window of drafted tokens in one multi-row pass. Now and then one row of that pass comes out flat: its top token has
+only 2-4% probability, and it is always followed by the same tail of junk tokens. The same position computed as an
+ordinary one-token step, or through the prompt path, gives a confident answer (`1` at 80-97% in the captured cases).
+Any token sampled from such a flat row is close to random, hence the strays. What raises the rate:
+
+- low-confidence drafts: `--dspark-conf 0.5` gave about 2 flat rows per 1,000 tokens, `0.7` about 0.5, and
+  `0.8` none in 4,000 tokens, but each step up costs speed;
+- a prompt read freshly in large chunks (`--prefill-chunk 1024`).
+
+Plain decoding with DSpark off was clean in every test. A dump of the conversation's stored state (window ring,
+compressor state, compressed KV and index keys) at a flat row matched an offline recompute within ordinary run-to-run
+noise. So the fault is in how the multi-row pass computes that row, not in damaged state. The exact kernel-level cause is
+still open. It was not checked on 1017; nothing found points at the weights.
+
+**How the guard works.** After each check, the engine looks at the top probability of every row it is about to use:
+the rows that accept drafts and the row that samples the next token. If one is below `MAYA_DS4_FLAT_GUARD` (0.1 by
+default), the round keeps only the tokens before that row and rolls the rest back. The conversation's next round then
+computes that position as an ordinary one-token step, with no DSpark draft and no prompt-lookup window. With two
+conversations at once (`--parallel 2`), the redone position is a one-row entry in the shared pass. The redo does not
+depend on which token was drawn, so sampling still follows the model's own distribution. Each catch costs one extra
+round, about 20-40 ms on four V100S. Rows that are legitimately flat, such as open-ended text at temperature 1, also
+take that extra round, but their output is unchanged.
+
+Measured on four V100S, TP4, 1214 UD-IQ2_XXS, `--dspark-conf 0.7`: 16 requests, each with a freshly read 805-token
+prompt and 500 tokens at temperature 1 (8,000 tokens per run). A stray here is a used row whose top token is below 10%.
+
+| Run | Strays | Guard catches | Time |
+| :--- | :---: | :---: | :---: |
+| One conversation, guard off | 1-4 per 4,000 tokens | - | 3.29 s per 500 tokens |
+| One conversation, guard on | 0 in 8,000 | 1 | 3.25 s per 500 tokens |
+| Two at once, guard off | 4 in 8,000 | - | 7.11 s per request |
+| Two at once, guard on | 0 in 8,000 | 2 | 7.14 s per request |
+
+Settings:
+
+- `MAYA_DS4_FLAT_GUARD` (or `DS4_FLAT_GUARD`): the threshold, 0.1 by default, at most 0.5. Set `0` to turn the guard off.
+- `--dspark-conf 0.7` is recommended with it. It produces about four times fewer flat rows than the engine's default
+  of 0.5 at the same speed, so the guard has less to catch.
+- Test switches, all off by default: `DS4_FLAT_TRACE=<p>` logs every used row below p with its window;
+  `DS4_ROUND_LOG=1` logs each check round; `DS4_STATE_DUMP=<prefix>` and `DS4_STATE_DUMP_END=<file>` write the
+  conversation's state at a flat row or after an `--ids` run, for comparison; `DS4_JUNK_DRAFTS=<id>` replaces every
+  draft with one token, which tests that a window cannot leak into earlier rows.
 
 The snapshot below is older and was not repeated for this checkpoint.
 

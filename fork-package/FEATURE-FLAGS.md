@@ -33,6 +33,20 @@ process. Each kernel gives the same bits as the one it replaces. Gains are what 
 `MAYA_DS4_RESIDENT_*`, `MAYA_DS4_AR_BLOCKS` and `MAYA_DS4_COMBINE_THREADS` are read by the engine under these names since
 14 December; before, only their `STRATA_` names were, and the server set those.
 
+## Added 15 December 2026
+
+The flat-row guard is the one setting on by default; the rest are test switches. The README's "Stray tokens in
+code" section explains them. "In use" is the live engine on 15 December, which also runs `--dspark-conf 0.7`.
+These names are not in `FLAG-OCCURRENCES.md` or the package's patch yet.
+
+| Setting | Meaning | Default | In use |
+|---|---|---|---|
+| `MAYA_DS4_FLAT_GUARD` (`DS4_FLAT_GUARD`) | A verify row the round would use whose top token is below this is not used; that position is redone as a one-token step. `0`: off; at most 0.5. | `0.1` | `0.1` |
+| `DS4_FLAT_TRACE` | Tests: a stderr line for every used verify row below this probability, with its window. | unset | unset |
+| `DS4_ROUND_LOG` | Tests: a stderr line for each single-conversation verify round (position, window, tokens kept, drafts). | unset | unset |
+| `DS4_STATE_DUMP`, `DS4_STATE_DUMP_END` | Tests: the conversation's rings, compressor state and compressed KV / index key rows into a file, at the first flat rows (up to 3) or after an `--ids` run. | unset | unset |
+| `DS4_JUNK_DRAFTS` | Tests: every DSpark draft replaced by this token id. The text is wrong; it shows whether a window leaks into its earlier rows. | unset | unset |
+
 ## Earlier settings
 
 | Flag(s) | Meaning and default in reconstructed source | Live state |
