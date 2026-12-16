@@ -18390,7 +18390,77 @@ struct Model::Impl {
         }
         std::fprintf(stderr, "ds4 flat: %s seq %d p0 %lld window %d kept %d next %d flat row %d (%lld of %lld rounds) | win%s\n",
                      where, seq, (long long) p0, T, m, next, j, ft_hits, ft_rounds, s.c_str());
+        if (seq < 0 && std::getenv("DS4_STATE_DUMP") != nullptr) state_dump_pending = true;   // (after the rollback)
         return gj;
+    }
+    // (tests) the bound conversation's state into `path`: "DS4S", pos (int64), then records - kind (int32: 'W' a trunk
+    // layer member's window ring, 'K' / 'S' its compressor's kv / score state, 'C' / 'I' a source's compressed KV / index
+    // key rows), index (layer or source), device, rows, row bytes (int32 x2, int64 x2), the bytes.  Ring: g.win slots
+    // (position p at p % win); C / I: the pos / ratio rows written so far.  tools: the job's state_diff.py
+    bool dump_state(const std::string& path, std::string& err) {
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            cudaDeviceSynchronize();
+        }
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        if (f == nullptr) {
+            err = "cannot write " + path;
+            return false;
+        }
+        std::fwrite("DS4S", 1, 4, f);
+        const int64_t p = pos;
+        std::fwrite(&p, 8, 1, f);
+        std::vector<uint8_t> buf;
+        auto rec = [&](int kind, int idx, int dev, const void* dptr, int64_t rows, int64_t rb) {
+            if (dptr == nullptr || rows <= 0) return;
+            buf.resize((size_t) (rows * rb));
+            cudaSetDevice(devs[(size_t) dev].id);
+            if (cudaMemcpy(buf.data(), dptr, buf.size(), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+            const int32_t h32[3] = {kind, idx, dev};
+            const int64_t h64[2] = {rows, rb};
+            std::fwrite(h32, 4, 3, f);
+            std::fwrite(h64, 8, 2, f);
+            std::fwrite(buf.data(), 1, buf.size(), f);
+        };
+        for (int il = 0; il < g.nl; ++il)
+            for (int m = 0; m < L[(size_t) il].nm; ++m) {
+                const Layer& l = member(L[(size_t) il], m);
+                rec('W', il, l.dev, l.win, g.win, (int64_t) win_rb());
+                if (l.c_kv != nullptr && l.ratio > 0) {
+                    rec('K', il, l.dev, l.c_kv, l.ratio, (int64_t) g.hd * 4);
+                    rec('S', il, l.dev, l.c_score, l.ratio, (int64_t) g.hd * 4);
+                }
+            }
+        for (size_t j = 0; j < srcs.size(); ++j) {
+            const int64_t n = std::min<int64_t>(p / std::max(1, srcs[j].ratio), srcs[j].cap);
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (di < srcs[j].ckv.size()) rec('C', (int) j, (int) di, srcs[j].ckv[di], n, (int64_t) ckv_rb());
+                if (di < srcs[j].ik.size()) rec('I', (int) j, (int) di, srcs[j].ik[di], n, (int64_t) ik_rb());
+            }
+        }
+        std::fclose(f);
+        return true;
+    }
+    // (tests) DS4_STATE_DUMP=<prefix>: at the first flat kept row of a verify (DS4_FLAT_TRACE's line), after its rollback,
+    // the state into <prefix>.<n>.state and the conversation's tokens into <prefix>.<n>.ids (at most 3)
+    int state_dumps = 0;
+    bool state_dump_pending = false;
+    void state_dump_now() {
+        state_dump_pending = false;
+        const char* pre = std::getenv("DS4_STATE_DUMP");
+        if (pre == nullptr || state_dumps >= 3) return;
+        const std::string base = std::string(pre) + "." + std::to_string(state_dumps++);
+        std::string e;
+        if (!dump_state(base + ".state", e)) {
+            std::fprintf(stderr, "ds4: state dump: %s\n", e.c_str());
+            return;
+        }
+        if (std::FILE* f = std::fopen((base + ".ids").c_str(), "w")) {
+            for (size_t i = 0; i < toks.size(); ++i) std::fprintf(f, i ? ",%d" : "%d", toks[i]);
+            std::fclose(f);
+        }
+        std::fprintf(stderr, "ds4: state dump %s at position %lld (%zu tokens)\n", base.c_str(), (long long) pos,
+                     toks.size());
     }
     // a pick's log-probabilities (lp_k >= 0 only; set_logprobs): its T tokens `ids` (lp_force in place of the last),
     // `rows` the T logit rows they came from on the head device, the penalty windows as the pick's (pen_rows from end0,
@@ -18627,6 +18697,7 @@ struct Model::Impl {
             NvRange nr("v.seed");
             if (!seed_drafter(p0, keep, 0, err)) return false;
         }
+        if (state_dump_pending) state_dump_now();   // (DS4_STATE_DUMP)
         accepted = m;
         st.drafts_offered += n;
         st.drafts_accepted += m;
@@ -24451,6 +24522,7 @@ bool Model::take_flat_redo() {
     return r;
 }
 long long Model::flat_redos() const { return p_->flat_redos; }
+bool Model::dump_state(const std::string& path, std::string& err) { return p_->dump_state(path, err); }
 void Model::set_logprobs(int k, int force) {
     p_->lp_k = k < 0 ? -1 : std::min(k, kTopLogprobs);
     p_->lp_force = k < 0 ? -1 : force;

@@ -227,6 +227,8 @@ public:
     /// row 0, no token this round) - the caller's next round for that conversation a plain step, no drafts
     bool take_flat_redo();
     long long flat_redos() const;   // verdicts cut so since the load
+    /// (tests) the bound conversation's rings, compressor states and compressed KV / index key rows into a file
+    bool dump_state(const std::string& path, std::string& err);
     const std::vector<LogprobRow>& logprobs() const;
     /// The last feed's logit rows on the host (rows x vocab floats).
     bool logits(std::vector<float>& out);
