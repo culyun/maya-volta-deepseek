@@ -18310,6 +18310,88 @@ struct Model::Impl {
             ++m;
         }
     }
+    // (tests) DS4_FLAT_TRACE=<p>: after a verify's picks, every row of its window through logprob_rows, and a line on
+    // stderr when a kept row's top token is below p (a row gone flat: the window's tokens, the verdict, each row's top).
+    // MAYA_DS4_FLAT_GUARD=<p> (DS4_FLAT_GUARD; off by default): the same check, and a kept row below p is not used - the
+    // verdict keeps the tokens of the rows before it, the state goes back to them and the conversation's next round
+    // computes that row as a plain step (take_flat_redo).  2026-12-15: a verify window's row now and then came out flat
+    // after a fresh prompt (top token ~2-4%, the same junk tail: 'alc', 'ALSE', '旬') where a step and the prompt path
+    // give a confident digit; the redo does not look at the token drawn, so the draws keep the model's distribution
+    LogprobRow* h_ft = nullptr;
+    LogprobRow* d_ft = nullptr;
+    int32_t* d_ft_ids = nullptr;
+    long long ft_rounds = 0, ft_hits = 0;
+    bool flat_redo = false;   // (the last verdict cut at a flat row: take_flat_redo)
+    long long flat_redos = 0;
+    static float flat_trace_p() {
+        static const float p = [] {
+            const char* e = std::getenv("DS4_FLAT_TRACE");
+            return e != nullptr ? (float) std::atof(e) : 0.0f;
+        }();
+        return p;
+    }
+    static float flat_guard_p() {
+        static const float p = [] {
+            const char* e = ds4_env("DS4_FLAT_GUARD");
+            const float x = e != nullptr ? (float) std::atof(e) : 0.0f;
+            const float v = std::isfinite(x) && x > 0.0f ? std::min(x, 0.5f) : 0.0f;
+            if (v > 0.0f)
+                std::fprintf(stderr, "ds4: DS4_FLAT_GUARD=%.3g: a verify's kept row whose top token is below that is "
+                                     "computed again as a step\n", v);
+            return v;
+        }();
+        return p;
+    }
+    static bool flat_check_on() { return flat_trace_p() > 0.0f || flat_guard_p() > 0.0f; }
+    // rows: the window's T rows of logits on the head device; win: its T tokens (win[0] the anchor, -1 if unknown);
+    // m: the drafts kept, next: the token after them
+    // -> the first kept row below the guard's p (-1: none, or the guard off)
+    int flat_trace(const float* rows, int T, const int* win, int m, int next, int64_t p0, int seq, const char* where) {
+        const float thr = std::max(flat_trace_p(), flat_guard_p());
+        if (thr <= 0.0f || T < 1 || T > kWin) return -1;
+        Dev& d = devs[(size_t) head_dev];
+        cudaSetDevice(d.id);
+        if (d_ft_ids == nullptr) {
+            std::string e;
+            if (!((h_ft != nullptr || halloc(h_ft, kWin, e)) && (d_ft != nullptr || dalloc(d, d_ft, kWin, e)) &&
+                  dalloc(d, d_ft_ids, kWin, e)))
+                return -1;
+        }
+        int ids[kWin];
+        for (int i = 0; i < T; ++i) ids[i] = i < m ? win[i + 1] : next;
+        cudaMemcpyAsync(d_ft_ids, ids, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, d.st);
+        logprob_rows(rows, g.vocab, T, nullptr, 0, 1.0f, 0.0f, 0.0f, d_ft_ids, 1, d_ft, d.st);
+        cudaMemcpyAsync(h_ft, d_ft, (size_t) T * sizeof(LogprobRow), cudaMemcpyDeviceToHost, d.st);
+        if (cudaStreamSynchronize(d.st) != cudaSuccess) return -1;
+        ++ft_rounds;
+        int j = -1;
+        for (int i = 0; i <= m && i < T; ++i)
+            if (h_ft[i].n >= 1 && std::exp((double) h_ft[i].top_lp[0]) < (double) thr) {
+                j = i;
+                break;
+            }
+        if (j < 0) return -1;
+        ++ft_hits;
+        int gj = -1;   // (the guard's row: the first kept one below its own p)
+        for (int i = j; flat_guard_p() > 0.0f && i <= m && i < T && gj < 0; ++i)
+            if (h_ft[i].n >= 1 && std::exp((double) h_ft[i].top_lp[0]) < (double) flat_guard_p()) gj = i;
+        if (flat_trace_p() <= 0.0f) return gj;
+        std::string s;
+        char b[64];
+        for (int i = 0; i < T; ++i) {
+            std::snprintf(b, sizeof b, " %d", win[i]);
+            s += b;
+        }
+        s += " | rows";
+        for (int i = 0; i < T; ++i) {
+            std::snprintf(b, sizeof b, " %d:%d:%.3f", i, h_ft[i].n >= 1 ? h_ft[i].top[0] : -1,
+                          h_ft[i].n >= 1 ? std::exp((double) h_ft[i].top_lp[0]) : 0.0);
+            s += b;
+        }
+        std::fprintf(stderr, "ds4 flat: %s seq %d p0 %lld window %d kept %d next %d flat row %d (%lld of %lld rounds) | win%s\n",
+                     where, seq, (long long) p0, T, m, next, j, ft_hits, ft_rounds, s.c_str());
+        return gj;
+    }
     // a pick's log-probabilities (lp_k >= 0 only; set_logprobs): its T tokens `ids` (lp_force in place of the last),
     // `rows` the T logit rows they came from on the head device, the penalty windows as the pick's (pen_rows from end0,
     // hist as there) -> lp_rows.  Called after the pick's own wait: its penalty rows and its token copy are done
@@ -18507,21 +18589,43 @@ struct Model::Impl {
                          : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, cur_bias,
                                       p0 + 1 + n);
         }
-        if (lp_k >= 0) {   // (each kept token's row - the drafts', then next's - before the window is undone)
+        // (DS4_FLAT_TRACE / DS4_FLAT_GUARD) a kept row gone flat: the verdict cut before it - the rows before it keep
+        // their tokens, the last of them the next anchor (not fed: keep stops before it); row 0 flat: nothing kept, the
+        // anchor itself again (next -2: no token this round).  take_flat_redo() then has the caller's next round a step
+        int keep = m + 1;
+        flat_redo = false;
+        if (flat_check_on()) {
+            const int fj = flat_trace(hd.logits, T, tk, m, next, p0, -1, "verify");
+            if (fj >= 0) {
+                flat_redo = true;
+                ++flat_redos;
+                if (fj == 0) {
+                    m = 0;
+                    next = -2;
+                    keep = 0;
+                } else {
+                    m = fj - 1;
+                    next = tk[fj];
+                    keep = fj;
+                }
+            }
+        }
+        if (lp_k >= 0 && next >= 0) {   // (each kept token's row - the drafts', then next's - before the window is undone)
             for (int i = 0; i < m; ++i) tk[i] = drafts[(size_t) i];
             tk[m] = next;
             lp_pick(hd.logits, m + 1, tk, p0 + 1);
-        }
+        } else if (lp_k >= 0)
+            lp_rows.clear();
         drafts_q = false;
         post_on = par && host_par() && g.n_mtp > 0;
         {
             NvRange nr("v.rollback");
-            rollback(p0, T, m + 1);
+            rollback(p0, T, keep);
         }
         post_on = false;
         {
             NvRange nr("v.seed");
-            if (!seed_drafter(p0, m + 1, 0, err)) return false;
+            if (!seed_drafter(p0, keep, 0, err)) return false;
         }
         accepted = m;
         st.drafts_offered += n;
@@ -23839,15 +23943,37 @@ struct Model::Impl {
                 CK(cudaStreamSynchronize(hd.st));
             }
         }
-        if (lp_k >= 0) {   // (each kept token's row - the drafts', then next's - before the run is undone)
+        int keep = m + 1;   // (DS4_FLAT_TRACE / DS4_FLAT_GUARD: verify()'s cut at a flat kept row)
+        flat_redo = false;
+        if (flat_check_on()) {   // (the anchor is not at hand here: -1)
+            int wt[kWin];
+            wt[0] = -1;
+            for (int k = 0; k < n && k + 1 < kWin; ++k) wt[k + 1] = drafts[(size_t) k];
+            const int fj = flat_trace(lg, r.n, wt, m, next, r.p0, r.seq, "verify_multi");
+            if (fj >= 0) {
+                flat_redo = true;
+                ++flat_redos;
+                if (fj == 0) {
+                    m = 0;
+                    next = -2;
+                    keep = 0;
+                } else {
+                    m = fj - 1;
+                    next = drafts[(size_t) fj - 1];
+                    keep = fj;
+                }
+            }
+        }
+        if (lp_k >= 0 && next >= 0) {   // (each kept token's row - the drafts', then next's - before the run is undone)
             int tk[kWin];
             for (int k = 0; k < m; ++k) tk[k] = drafts[(size_t) k];
             tk[m] = next;
             lp_pick(lg, m + 1, tk, r.p0 + 1, &q.toks);
-        }
+        } else if (lp_k >= 0)
+            lp_rows.clear();
         // (the runs go back to what they kept once every verdict is in: no verdict waits behind another's rollback, and
         //  the drafter rings are seeded together)
-        r.keep = m + 1;
+        r.keep = keep;
         bool ok = true;
         if (std::none_of(mruns.begin(), mruns.end(), [](const MRun& x) { return x.open; })) {
             std::vector<SeedRun> sr;
@@ -23855,7 +23981,7 @@ struct Model::Impl {
             for (size_t k = 0; k < mruns.size(); ++k) {
                 const MRun& x = mruns[k];
                 rollback_run((int) k, x.keep);
-                sr.push_back({x.seq, x.p0, x.r0, x.keep});
+                if (x.keep > 0) sr.push_back({x.seq, x.p0, x.r0, x.keep});   // (keep 0: a flat row 0's redo)
                 rows = std::max(rows, x.r0 + x.n);
             }
             ok = seed_runs(sr, rows, err);
@@ -24319,6 +24445,12 @@ void Model::set_penalties(int last_n, float repeat, float freq, float present) {
 void Model::set_logit_bias(const std::vector<std::pair<int, float>>& entries) { p_->set_logit_bias(entries); }
 void Model::set_spec_relax(float theta) { p_->relax = std::isfinite(theta) && theta > 0.0f ? std::min(theta, 1.0f) : 0.0f; }
 long long Model::spec_relaxed() const { return p_->relaxed_n; }
+bool Model::take_flat_redo() {
+    const bool r = p_->flat_redo;
+    p_->flat_redo = false;
+    return r;
+}
+long long Model::flat_redos() const { return p_->flat_redos; }
 void Model::set_logprobs(int k, int force) {
     p_->lp_k = k < 0 ? -1 : std::min(k, kTopLogprobs);
     p_->lp_force = k < 0 ? -1 : force;

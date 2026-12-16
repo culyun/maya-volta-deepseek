@@ -306,6 +306,18 @@ std::string per_position(const strata::ds4::Stats& s0, const strata::ds4::Stats&
 const char* ds4_env(const char* name);   // (below)
 // MAYA_DS4_SPEC_RELAX=theta (DS4_SPEC_RELAX): MARS-style relaxed verification for every request that does not set its
 // own spec_relax (Model::set_spec_relax; lossy, unset or 0: the exact rule).  Read once, logged once
+// (tests) DS4_JUNK_DRAFTS=<token id>: every DSpark draft replaced by that token before its window is verified - the
+// drafts are all but never kept, so each round's only kept row is the window's first, the anchor's: a row that reads
+// the drafts after it (a causal leak in a verify window) shows there.  Unset: the drafts as drafted
+int junk_draft_id() {
+    static const int v = [] {
+        const char* e = std::getenv("DS4_JUNK_DRAFTS");
+        const int x = e != nullptr ? std::atoi(e) : -1;
+        if (x >= 0) std::fprintf(stderr, "maya-ds4: DS4_JUNK_DRAFTS=%d: every draft replaced by token %d (tests)\n", x, x);
+        return x;
+    }();
+    return v;
+}
 float spec_relax_default() {
     static const float v = [] {
         const char* e = ds4_env("DS4_SPEC_RELAX");
@@ -463,7 +475,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             if (rl.on()) rl.note(pos0, true, t - 1, t - 1, acc, {});
             counter += (unsigned long long) acc + 1;
             for (int i = 0; i < acc; ++i) out.push_back(lw[(size_t) i]);
-            out.push_back(next);
+            if (next >= 0) out.push_back(next);   // (next -2: DS4_FLAT_GUARD cut at row 0, no token)
             offered = t - 1;
             accepted = acc;
             const double ms = now_ms() - t0 + lk->draft_ms;   // (as a round that drafted: the policy's costs stay alike)
@@ -518,12 +530,13 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
         }
         if (keep > 0) {
             drafts.resize((size_t) keep);
+            if (const int jd = junk_draft_id(); jd >= 0) std::fill(drafts.begin(), drafts.end(), jd);   // (tests)
             int acc = 0, next = -1;
             if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
             if (rl.on()) rl.note(pos0, from_lk, from_lk ? keep : made, keep, acc, conf);
             counter += (unsigned long long) acc + 1;
             for (int i = 0; i < acc; ++i) out.push_back(drafts[(size_t) i]);
-            out.push_back(next);
+            if (next >= 0) out.push_back(next);   // (next -2: DS4_FLAT_GUARD cut at row 0, no token)
             offered = keep;
             accepted = acc;
             if (dc != nullptr) {   // (the round's time by its rows, the lookup's windows too; DSpark's drafts' verdicts)
@@ -557,7 +570,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             if (rl.on()) rl.note(pos0, true, k, (int) drafts.size(), acc, {});
             counter += (unsigned long long) acc + 1;
             for (int i = 0; i < acc; ++i) out.push_back(drafts[(size_t) i]);
-            out.push_back(next);
+            if (next >= 0) out.push_back(next);   // (next -2: DS4_FLAT_GUARD cut at row 0, no token)
             offered = (int) drafts.size();
             accepted = acc;
             lk->policy.observe(true, pk.t, acc, match, now_ms() - t0);
@@ -2092,7 +2105,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 break;
             }
             if (produced >= limit || m.pos() >= m.max_context()) break;
-            if (got.empty()) {   // the next round: the drafts (if any) and the token after them
+            // the next round: the drafts (if any) and the token after them - again at once, the drafter resting, when
+            // DS4_FLAT_GUARD cut its verdict at row 0 (nothing new: the same anchor's row through a step)
+            for (int redo = 0; got.empty() && redo < 8; ++redo) {
                 int room = (int) std::min<long long>(limit - produced, m.max_context() - m.pos());
                 const bool close_think = in_think && (produced >= r.think_budget || r.soft_hit);
                 if (close_think) room = 1;
@@ -2112,10 +2127,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 d_off += off;
                 d_acc += acc;
                 cool = try_spec && off == 0;
+                if (m.take_flat_redo()) cool = true;   // (DS4_FLAT_GUARD: the next round a step)
                 if (close_think && !got.empty()) got.back() = r.think_end;   // (room 1: one token, not fed yet)
                 std::reverse(got.begin(), got.end());
                 if (r.logprobs >= 0) got_lp = lp_take(m, got.size());
                 dump_rows();
+            }
+            if (got.empty()) {   // (a cancel above, or a guard that kept cutting)
+                if (std::strcmp(finish, "cancel") != 0) std::fprintf(stderr, "ds4: no token after 8 rounds\n");
+                break;
             }
             tok = got.back();
             got.pop_back();
@@ -2245,6 +2265,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
             const char* finish = "length";
             bool cool = false, in_think = false, done = false;
+            bool redo = false;   // (DS4_FLAT_GUARD cut at row 0: its token again through a step, not printed again)
             bool reading = false;   // its prompt is being read, a piece a turn
             bool ended = false;     // it ended while its prompt was read (its DONE written)
             unsigned long long counter = 0;   // (its own: its picks the same alone or beside others)
@@ -2525,6 +2546,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         a.done = true;
                         break;
                     }
+                    if (a.redo) {   // (DS4_FLAT_GUARD: the anchor printed already, its row computed again)
+                        a.redo = false;
+                        need.push_back(&a);
+                        break;
+                    }
                     std::printf("T %lld %d\n", a.r.rid, a.tok);
                     if (a.r.logprobs >= 0) lp_out(a.r.rid, a.tok, a.tok_lp);
                     beat();
@@ -2589,10 +2615,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     a.d_off += off;
                     a.d_acc += acc;
                     a.cool = try_spec && off == 0;
+                    if (m.take_flat_redo()) a.cool = true;   // (DS4_FLAT_GUARD: the next round a step)
                     if (closing && !a.got.empty()) a.got.back() = a.r.think_end;
                     std::reverse(a.got.begin(), a.got.end());
                     if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
-                    next_tok(a);
+                    if (a.got.empty()) a.redo = true;   // (a cut at row 0: nothing new this round)
+                    else next_tok(a);
                 }
             } else if (need.size() > 1) {   // several: a round of each through the model together
                 // each one's drafts (DSpark, a conversation at a time: its own drafter rings) while their confidence
@@ -2743,6 +2771,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         decode_trace.end();
                     } else if (decode_trace.on && !decode_trace.active) ++decode_trace.count;
                 } else {
+                    if (const int jd = junk_draft_id(); jd >= 0)   // (tests: DS4_JUNK_DRAFTS)
+                        for (auto& dv : drafts) std::fill(dv.begin(), dv.end(), jd);
                     std::vector<std::vector<int>> rows((size_t) nn);
                     std::vector<const int*> tp((size_t) nn);
                     std::vector<int> sv((size_t) nn), lens((size_t) nn);
@@ -2776,12 +2806,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                             a.d_off += (long long) d.size();
                             a.d_acc += acc;
                             a.cool = tried[(size_t) i] && d.empty();
+                            if (m.take_flat_redo()) a.cool = true;   // (DS4_FLAT_GUARD: the next round a step)
                             a.got.assign(d.begin(), d.begin() + acc);
-                            a.got.push_back(next);
-                            if (closing[(size_t) i]) a.got.back() = a.r.think_end;
+                            if (next >= 0) a.got.push_back(next);   // (next -2: a cut at row 0, no token)
+                            if (closing[(size_t) i] && !a.got.empty()) a.got.back() = a.r.think_end;
                             std::reverse(a.got.begin(), a.got.end());
                             if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
-                            next_tok(a);
+                            if (a.got.empty()) a.redo = true;
+                            else next_tok(a);
                         }
                     if (trace_step) {
 #if MAYA_HAVE_NVTX

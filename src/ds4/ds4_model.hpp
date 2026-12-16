@@ -223,6 +223,10 @@ public:
     /// the rows after it keep their own exact verdicts.  verify() only (not verify_multi)
     void set_spec_relax(float theta);
     long long spec_relaxed() const;   // drafts kept by the relaxation since the load
+    /// DS4_FLAT_GUARD: true once after a verify() / verify_multi() whose verdict was cut at a flat kept row (next -2:
+    /// row 0, no token this round) - the caller's next round for that conversation a plain step, no drafts
+    bool take_flat_redo();
+    long long flat_redos() const;   // verdicts cut so since the load
     const std::vector<LogprobRow>& logprobs() const;
     /// The last feed's logit rows on the host (rows x vocab floats).
     bool logits(std::vector<float>& out);
