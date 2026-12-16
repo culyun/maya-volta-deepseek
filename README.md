@@ -118,6 +118,68 @@ Settings:
   conversation's state at a flat row or after an `--ids` run, for comparison; `DS4_JUNK_DRAFTS=<id>` replaces every
   draft with one token, which tests that a window cannot leak into earlier rows.
 
+## Unbound: an adapter option (16 December 2026)
+
+> DeepSeek-V4.1-Flash-1214 Unbound by nokeep labs (https://nokeep.ai), under the nokeep Unbound Attribution License
+> 1.0. A derivative keeps "Unbound" in its name and carries this credit.
+
+[nokeepai/DeepSeek-V4.1-Flash-1214-Unbound](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound) is a
+23 MB overlay on DeepSeek-V4.1-Flash-1214. In layers 7 to 38 it edits the matrices that write into the residual stream:
+the attention output (`wo_b`), the shared expert's down projection and 64 routed experts' down projections a layer. Each
+edit is a rank-3 projection with norm-preserving column scales, plus a rank-32 delta for some layers and a change to
+the router's selection bias.
+
+The engine applies it as an adapter on top of the unedited Unsloth GGUF. The model files are not rewritten.
+Baking the edit into the quants fails for the 2-bit experts: an IQ2_S expert requantized with the edit ends up
+1.4 to 2.7 times farther from the edited weights than the unedited expert is.
+
+**Turning it on.** `--unbound FILE`, or `MAYA_DS4_UNBOUND=FILE` in a config's `env`. It applies to every conversation
+from load. The start-up log prints what it edits and the credit line. GGUF packs only. Saved conversation caches were
+computed without it, so give it its own folder (`MAYA_DS4_SLOT_DIR`).
+
+**Two kinds of adapter file**, both built with `tools/unbound/` (see its README):
+
+- **Baked (recommended).** About 1.4 GB. The attention output and shared-expert weights are Q8_0, Q6_K or Q5_K, and
+  they hold the edit almost exactly. The file carries them already edited, in their own types and under the pack's own
+  names. The engine reads them from the adapter instead of the model files, with plain reads and no mapping. Only the
+  routed experts are edited as the model runs: each edited expert's input scale is applied inside the rounding that
+  already runs before its down projection, and its output is projected before the experts are summed. That is one
+  extra GPU step a layer.
+- **All at run time.** 64 MB. Every edit is applied to each writer's output as the model runs:
+  `W' x = P (W (D ∘ x)) + U (V x)`. Each term is linear, so each tensor-parallel member applies it to its own partial
+  sum before the all-reduce, and the result is exact. That is about ten extra GPU steps a layer.
+
+**Accuracy.** Each check below compares against the overlay's own applier, which edits the full-precision weights:
+
+- On the CPU, with the engine's four-way split, the run-time edit matches it to a relative error of about 4e-8 on
+  every writer checked (layers 12, 21, 30 and 37). The edit itself changes outputs by 1 to 5%.
+- The baked Q8_0 weights (layers 7 to 26) keep 99.3 to 99.7% of the edit; the Q6_K and Q5_K ones (27 to 38) keep 93.7 to
+  97%. Their rounding noise is 0.92 to 0.99 times that of Unsloth's unedited quant.
+
+**Speed.** Four V100S, TP4, 1214 UD-IQ2_XXS, production settings, 8 coding prompts (805 tokens in, 400 out), greedy,
+DSpark on. The arms produce different text and so keep different numbers of drafts, so the comparison is time per
+verify round. Each arm ran in its own process; differences of 1-2% are within noise.
+
+| Engine | ms per verify round |
+| :--- | :---: |
+| No adapter | 29.7 |
+| Baked adapter | 29.7 |
+| All at run time | 31.3 (+5%) |
+
+The baked adapter also leaves one expert fewer in VRAM (5547 on the CPU lane against 5546). In a spot check of six
+short prompts the baked and all-at-run-time adapters gave the same text where the edit showed. The edit's effect on
+behaviour has not been measured with a deterministic A/B or a quality suite yet.
+
+Not covered: the MTP (DSpark) layers, which the overlay does not edit, and `DS4_LANE_PARITY`'s per-member CPU rows,
+which print a warning.
+
+## Longer answers: `max_tokens_floor` (16 December 2026)
+
+Some clients cap every answer at 8192 tokens, which cuts long file writes short. A config's `"max_tokens_floor": N`
+makes the server raise any request asking for at least 4096 tokens (`"max_tokens_floor_from"`) but fewer than N to N,
+and log it. Requests below 4096 are left alone. If a raised cap does not fit the context left, it is shortened to the room
+left instead of the request being refused. Production uses 32768.
+
 The snapshot below is older and was not repeated for this checkpoint.
 
 ## Context-length performance snapshot

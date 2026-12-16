@@ -35,11 +35,12 @@ process. Each kernel gives the same bits as the one it replaces. Gains are what 
 
 ## Added 16 December 2026: the Unbound runtime adapter
 
-Off unless given. It has not been run on GPUs yet: see `tools/unbound/README.md`.
+Off unless given; see the README's Unbound section and `tools/unbound/README.md`. "In use" is production on 16 December.
 
 | Setting | Meaning | Default | In use |
 |---|---|---|---|
-| `--unbound FILE` (`MAYA_DS4_UNBOUND`) | Applies nokeep labs' DeepSeek-V4.1-Flash-1214 Unbound v2 overlay to the unedited GGUF weights as the model runs, for every conversation. `FILE` is the adapter `tools/unbound/make_adapter.py` writes. A baked adapter (`DENSE=`) also replaces the attention output and shared-expert weights; only the routed experts are then edited at run time. GGUF packs only. | unset | unset |
+| `--unbound FILE` (`MAYA_DS4_UNBOUND`) | Applies nokeep labs' DeepSeek-V4.1-Flash-1214 Unbound v2 overlay to the unedited GGUF weights as the model runs, for every conversation. `FILE` is the adapter `tools/unbound/make_adapter.py` writes. A baked adapter (`DENSE=`) also replaces the attention output and shared-expert weights; only the routed experts are then edited at run time. GGUF packs only. | unset | the baked adapter |
+| `max_tokens_floor` (server config key; `max_tokens_floor_from`, default 4096) | A request asking for at least `max_tokens_floor_from` but fewer than this many output tokens gets this many; a raised cap that does not fit the context is shortened to the room left. | unset (off) | `32768` |
 
 ## Added 15 December 2026
 

@@ -2395,6 +2395,10 @@ class Service:
                  fit_max_tokens: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
+        # the config's "max_tokens_floor": a request asking for at least max_tokens_floor_from (4096) tokens but fewer
+        # than the floor gets the floor (clients that cap long answers at 8192); 0: off.  A raised cap that does not
+        # fit the context is shortened to the room left, not refused
+        self.max_tokens_floor, self.max_tokens_floor_from = 0, 4096
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
@@ -2594,6 +2598,13 @@ class Service:
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
         s = self.shared
+        fl = self.max_tokens_floor
+        if fl > 0:
+            for k in ("max_tokens", "max_completion_tokens"):
+                v = req.get(k)
+                if isinstance(v, int) and not isinstance(v, bool) and self.max_tokens_floor_from <= v < fl:
+                    print(f"[maya] {k} {v} raised to {fl} (the config's max_tokens_floor)", flush=True)
+                    req = {**req, k: fl}
         if not s:
             return req
         req = dict(req)
@@ -3688,7 +3699,7 @@ class Service:
                                       "never truncated")
             max_new = room
         elif max_new > room:
-            if not self.fit_max_tokens:
+            if not self.fit_max_tokens and not (self.max_tokens_floor > 0 and max_new == self.max_tokens_floor):
                 raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated")
@@ -7420,6 +7431,11 @@ def main() -> int:
                 svc.lookup = int(models.flag(args, "--suffix-draft", "3")) > 0
             except ValueError:
                 svc.lookup = True
+    if cfg and int(cfg.get("max_tokens_floor") or 0) > 0:   # (Service.max_tokens_floor)
+        svc.max_tokens_floor = int(cfg["max_tokens_floor"])
+        svc.max_tokens_floor_from = int(cfg.get("max_tokens_floor_from") or 4096)
+        print(f"[maya] max_tokens: requests asking for {svc.max_tokens_floor_from} to {svc.max_tokens_floor - 1} "
+              f"get {svc.max_tokens_floor}", flush=True)
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         try:
