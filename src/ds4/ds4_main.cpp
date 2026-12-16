@@ -442,6 +442,9 @@ struct DraftCost {
 // confidence holds (at most `room` - 1 of them) - or the lookup's (lk, above) - verified together; else a plain step.
 // `out` gets the tokens that follow tok (the accepted drafts, then the trunk's next), the last of them the next round's
 // tok.  dc (DS4_DRAFT_COST, above): how many of the drafts by their cost
+// DS4_FLAT_GUARD: the round after a cut verdict, a plain one-token step (no DSpark, no lookup window)
+static bool g_flat_step = false;
+
 bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
            int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr) {
@@ -449,7 +452,9 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
     offered = accepted = 0;
     const double t0 = now_ms();
     int match = 0;
-    const bool drafter = spec && room > 1 && m.draft_block() > 0;
+    const bool force_step = g_flat_step;
+    g_flat_step = false;
+    const bool drafter = !force_step && spec && room > 1 && m.draft_block() > 0;
     RoundLog& rl = round_log();   // (DS4_ROUND_LOG, --spec-eval)
     const long long pos0 = rl.on() ? (long long) m.pos() : 0;
     if (rl.on()) rl.made = -1;
@@ -558,7 +563,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
     // no drafter this round (DSpark not loaded or off, or resting after a round of drafts below its confidence): the
     // lookup's drafts alone, where the policy expects more committed tokens a millisecond from them than from a plain
     // step - each a point to verify(), as beside DSpark
-    if (lk != nullptr && !drafter && room > 1) {
+    if (lk != nullptr && !drafter && !force_step && room > 1) {
         const int k = lk->sfx.propose(std::min(room, m.verify_max()) - 1, lk->buf.data());
         match = lk->sfx.last_match();
         strata::spec::DraftPolicy::Pick pk;
@@ -2127,7 +2132,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 d_off += off;
                 d_acc += acc;
                 cool = try_spec && off == 0;
-                if (m.take_flat_redo()) cool = true;   // (DS4_FLAT_GUARD: the next round a step)
+                if (m.take_flat_redo()) cool = g_flat_step = true;   // (DS4_FLAT_GUARD: the next round a step)
                 if (close_think && !got.empty()) got.back() = r.think_end;   // (room 1: one token, not fed yet)
                 std::reverse(got.begin(), got.end());
                 if (r.logprobs >= 0) got_lp = lp_take(m, got.size());
@@ -2615,7 +2620,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     a.d_off += off;
                     a.d_acc += acc;
                     a.cool = try_spec && off == 0;
-                    if (m.take_flat_redo()) a.cool = true;   // (DS4_FLAT_GUARD: the next round a step)
+                    if (m.take_flat_redo()) a.cool = g_flat_step = true;   // (DS4_FLAT_GUARD: the next round a step)
                     if (closing && !a.got.empty()) a.got.back() = a.r.think_end;
                     std::reverse(a.got.begin(), a.got.end());
                     if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
@@ -2806,7 +2811,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                             a.d_off += (long long) d.size();
                             a.d_acc += acc;
                             a.cool = tried[(size_t) i] && d.empty();
-                            if (m.take_flat_redo()) a.cool = true;   // (DS4_FLAT_GUARD: the next round a step)
+                            if (m.take_flat_redo()) a.cool = true;   // (round(): no g_flat_step - another conversation's)   // (DS4_FLAT_GUARD: the next round a step)
                             a.got.assign(d.begin(), d.begin() + acc);
                             if (next >= 0) a.got.push_back(next);   // (next -2: a cut at row 0, no token)
                             if (closing[(size_t) i] && !a.got.empty()) a.got.back() = a.r.think_end;

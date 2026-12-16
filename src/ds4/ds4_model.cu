@@ -18693,6 +18693,13 @@ struct Model::Impl {
             rollback(p0, T, keep);
         }
         post_on = false;
+        static const bool round_log = std::getenv("DS4_ROUND_LOG") != nullptr;   // (tests) a line a verify round
+        if (round_log) {
+            std::string ds;
+            for (int i = 0; i + 1 < T; ++i) ds += " " + std::to_string(drafts[(size_t) i]);
+            std::fprintf(stderr, "ds4 round: p0 %lld window %d keep %d next %d | drafts%s\n", (long long) p0, T, keep,
+                         next, ds.c_str());
+        }
         {
             NvRange nr("v.seed");
             if (!seed_drafter(p0, keep, 0, err)) return false;
