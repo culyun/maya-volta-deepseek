@@ -77,7 +77,7 @@ These names are not in `FLAG-OCCURRENCES.md` or the package's patch yet.
 | `STRATA_DS4_AR_BLOCKS` | Reduce-scatter block count, bounded to existing flag layout; default original maximum 64. `MAYA_DS4_AR_BLOCKS` also present via aliasing. | `8` under both spellings |
 | `STRATA_DS4_COMBINE_THREADS` | GGUF combine block size, rounded to warp multiples and capped at 256; invalid/small/unset falls back to 128. | unset: 128 |
 | `STRATA_DS4_RESIDENT_BIAS`, `...BIAS_TOP` | Penalize nonresident expert selection, with separately configurable first pick. Defaults 0; first-pick default follows bias. | bias `0`; top unset |
-| `STRATA_DS4_RESIDENT_ABS`, `...ABS_BLOCK` | Width-dependent nonresident expert selection penalty. Both default 0. Can change selected experts; mixture weights use unpenalized scores. | `1`, `2` (also mirrored as `MAYA_DS4_...`) |
+| `STRATA_DS4_RESIDENT_ABS`, `...ABS_BLOCK` | Nonresident expert selection penalty: `ABS` at one row, plus `ABS_BLOCK` per extra verified row. **Since 18 December the default is `ABS` 1, `ABS_BLOCK` 0 (flat)**; before, both defaulted to 0. `ABS=0` turns it off (bit-exact checks such as `--multi-check` need that). Can change selected experts; mixture weights use unpenalized scores. A width-scaled penalty (`ABS_BLOCK` 2) cost about 5% perplexity; see the README's routing-penalty section. | `1`, `0` (also mirrored as `MAYA_DS4_...`; `2` until 18 December) |
 | `STRATA_DS4_RESIDENT_TOPK`, `...SKIP_W` | Optional resident top-k/weight skip controls, both default 0. | both `0`, also mirrored |
 | `STRATA_DS4_CACHE_SCORE` | Weight expert-cache heat by router weight; default off. | unset |
 | `STRATA_DS4_NO_LANE_WAIT` | Diagnostic experiment that skips a CPU lane wait; default off. | unset |

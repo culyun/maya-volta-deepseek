@@ -182,6 +182,32 @@ left instead of the request being refused. Production uses 32768.
 
 The snapshot below is older and was not repeated for this checkpoint.
 
+## Routing penalty: flat by default (18 December 2026)
+
+When an expert the router picks is not on the GPUs, the engine computes it on the CPU, which is slower. A penalty on those
+experts' router scores (`STRATA_DS4_RESIDENT_ABS`) makes the router prefer ones already on the GPUs; the experts' mixture weights
+still use the real scores. The recorded production settings scaled it with the verify window, `ABS` 1 plus `ABS_BLOCK` 2 per
+extra row: 3 at two rows, 5 at three, 7 at four. That was tuned for speed alone. Measured on 17 December, it cost quality and
+no speed, so the default is now a flat penalty of 1 at every window width (`ABS` 1, `ABS_BLOCK` 0). `STRATA_DS4_RESIDENT_ABS=0`
+turns it off.
+
+**Perplexity.** Four V100S, TP4, 1214 UD-IQ2_XXS, the engine's `--ppl` on 2,048-token sequences of code and docs. The penalty
+acts only while generating, so these runs score one token at a time through the decode path (`DS4_PPL_STEP=1`, 4 sequences):
+
+| Penalty | Perplexity | Change |
+| :--- | :---: | :---: |
+| Off | 2.0703 | |
+| 1 (the new default, any window) | 2.0628 | -0.4% (noise) |
+| 6 (about what a typical verify window got before) | 2.1729 | **+5.0%**, worse on all 4 sequences |
+
+The engine's speed and routing flags are not the cause. With all of them on (the recorded settings) against all off, the prompt
+path scores 2.2232 against 2.2207 on 8 sequences, -0.11%, with per-sequence differences both ways.
+
+**Speed.** Production, the same 24 requests (6 prompts at temperature 0 and 1, twice each), the old setting against the new:
+82.81 against 84.24 tokens/s (+1.8%, 15 of 24 requests faster), drafts kept 86.1% against 88.8%, GPU expert hit rate 99.87%
+against 99.86%. Separate runs vary by about 5%, so read this as "no slower". More drafts are kept because the drafter never had
+the penalty: a stronger one in the verify window made its guesses agree less often.
+
 ## Context-length performance snapshot
 
 Measured on a Proxmox VM with a Epyc 7452, 110gb of memory on the VM, four 150 W Tesla V100S GPUs with P2P TP4 passed through, stock DSpark, greedy

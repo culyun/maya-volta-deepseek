@@ -4636,14 +4636,14 @@ struct ResidentSkip {
     float b;
     float btop;    // (Phase 8AB) the penalty for the FIRST pick only: 0 keeps the router's own top expert
     // (Phase 8BT) AcceptMoE-flavoured per-block adaptive penalty: a verification block of T rows activates the union
-    // of its rows' experts, so a miss costs more the wider the block.  base 0 (default) = off, bit-identical.
+    // of its rows' experts, so a miss costs more the wider the block.  Default 1, flat (block 0): 0 = off, bit-identical.
     float abs;       // STRATA_DS4_RESIDENT_ABS: the base penalty at T=1
     float abs_block; // STRATA_DS4_RESIDENT_ABS_BLOCK: added per extra verified row (0 = a flat penalty)
 };
 ResidentSkip resident_skip() {
     static const ResidentSkip rs = [] {
         const auto either = [](const char* v, const char* old) { return v != nullptr ? v : std::getenv(old); };
-        ResidentSkip r{0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f};
+        ResidentSkip r{0.0f, 0, 0.0f, 0.0f, 1.0f, 0.0f};   // (abs 1 flat: free in perplexity, 12-17; a wider block cost +5%)
         if (const char* v = either(std::getenv("MAYA_DS4_RESIDENT_SKIP_W"), "STRATA_DS4_RESIDENT_SKIP_W")) r.w = std::max(0.0f, std::min(0.9f, (float) std::atof(v)));
         if (const char* v = either(std::getenv("MAYA_DS4_RESIDENT_TOPK"), "STRATA_DS4_RESIDENT_TOPK")) r.k = std::max(0, std::min(kPicks, std::atoi(v)));
         if (const char* v = either(std::getenv("MAYA_DS4_RESIDENT_BIAS"), "STRATA_DS4_RESIDENT_BIAS")) r.b = std::max(0.0f, std::min(1.0e6f, (float) std::atof(v)));
