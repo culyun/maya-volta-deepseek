@@ -22897,7 +22897,7 @@ struct Model::Impl {
                     // (the undo log: committed writes, each conversation's to its own - a verify window's: undo_commit)
                     const bool undo_comp = !spec_win && undo_h() > 0;
                     compress_win(ckr, cgr, A.c_kv, A.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, d.latent, s,
-                                 undo_comp ? A.undo_kv : nullptr, undo_comp ? A.undo_sc : nullptr, undo_h(), pd);
+                                 undo_comp ? A.undo_kv : nullptr, undo_comp ? A.undo_sc : nullptr, undo_h(), nullptr);   // (waihola H1: host p0)
                 }
             }
             Rows lim;
@@ -22936,7 +22936,8 @@ struct Model::Impl {
                 const bool pad_ok = T <= kWin;
                 const int ng_max_i = pad_ok ? std::min(16, (int) ((T + R - 1) / R) + 1) : ng;
                 if (l.owns_k && ng > 0) {   // (no group completed: every row masked, nothing to launch)
-                    if (!mv(d, {job(l.i_wk, d.latent, d.ikr, pad_ok ? ng_max_i : ng, HD, g.ix_hd)}, err)) return false;
+                    (void) pad_ok; (void) ng_max_i;
+                    if (!mv(d, {job(l.i_wk, d.latent, d.ikr, ng, HD, g.ix_hd)}, err)) return false;   // (waihola H2: ng rows, host)
                     Finish fi;
                     fi.w = l.ik_norm;
                     fi.eps = g.eps;
@@ -22945,15 +22946,14 @@ struct Model::Impl {
                     fi.pos_step = R;
                     fi.freqs = freqs;
                     fi.quant = 3;
-                    fi.pdst = (*A.ik)[(size_t) l.dev];   // (8BX) offset from the plan buffer
+                    fi.pdst = (*A.ik)[(size_t) l.dev] + (size_t) g_first * ik_rb();   // (waihola H2: host offset, v1.1.60)
                     fi.pdst_stride = (long long) ik_rb();
                     fi.off_stride = (long long) ik_rb();
-                    fi.p0_dev = pd;   // (8CC) g_first = p0/R, ng = (p0+T)/R - p0/R on the device
                     fi.T = T;
-                    finish(d.ikr, pad_ok ? ng_max_i : ng, g.ix_hd, g.ix_hd, fi, s);   // (8BQ) masked past ng on the decode path
+                    finish(d.ikr, ng, g.ix_hd, g.ix_hd, fi, s);   // (waihola H2: no device position)   // (8BQ) masked past ng on the decode path
                     // (the pinned stage at the run's own rows: a multi step's runs replicate one after another, and
                     //  the next run's copy out must not overwrite rows another device has not copied in yet)
-                    if (!wp.par && !replicate((*A.ik), ks.h_ik + (size_t) r0 * ik_rb(), ks.ev_ik, fi.pdst, ik_rb(),
+                    if (!wp.par && !replicate((*A.ik), ks.h_ik + (size_t) r0 * ik_rb(), ks.ev_ik, (*A.ik)[(size_t) l.dev], ik_rb(),
                                               (size_t) g_first * ik_rb(),
                                               (size_t) ng * ik_rb(), l.dev, err))
                         return false;
@@ -23048,13 +23048,13 @@ struct Model::Impl {
                 fc.pos_step = R;
                 fc.freqs = freqs;
                 fc.quant = 2;
-                fc.pdst = (*A.ckv)[(size_t) l.dev];   // (8BX) the row offset now comes from the plan buffer
+                fc.pdst = (*A.ckv)[(size_t) l.dev] + (size_t) g_first * ckv_rb();   // (waihola H2: host offset, v1.1.60)
                 fc.pdst_stride = (long long) ckv_rb();
                 fc.off_stride = (long long) ckv_rb();
-                fc.p0_dev = pd;   // (8CC) g_first = p0/R, ng = (p0+T)/R - p0/R on the device
                 fc.T = T;
-                finish(d.latent, ng_max, HD, HD, fc, s);
-                if (!wp.par && !replicate((*A.ckv), sr.h_ckv + (size_t) r0 * ckv_rb(), sr.ev_ckv, fc.pdst, ckv_rb(),
+                (void) ng_max;
+                if (ng > 0) finish(d.latent, ng, HD, HD, fc, s);   // (waihola H2: host ng, no device position)
+                if (!wp.par && !replicate((*A.ckv), sr.h_ckv + (size_t) r0 * ckv_rb(), sr.ev_ckv, (*A.ckv)[(size_t) l.dev], ckv_rb(),
                                           (size_t) g_first * ckv_rb(),
                                           (size_t) ng * ckv_rb(), l.dev, err))
                     return false;
@@ -23062,20 +23062,15 @@ struct Model::Impl {
                     // (8CC) the sources' g_first row offsets come from the plan buffer on the device, so the hand-off's
                     // pointers are stable (capture-ready): gather the new ckv and index-key rows into d.rep_stage.
                     Xfer x;
-                    x.src[0] = d.rep_stage;
+                    x.src[0] = fc.pdst;   // (waihola H2: the new rows' own address, v1.1.60)
                     x.dst[0] = sr.x_stage;
                     x.bytes[0] = (size_t) ng * ckv_rb();
                     x.n = 1;
-                    if (ng > 0)
-                        rep_gather(d.rep_stage, fc.pdst, d.ng_dev + 1, ckv_rb(), (size_t) ng * ckv_rb(), s);
                     if (l.owns_k && (*A.ik)[(size_t) l.dev] != nullptr) {
-                        x.src[1] = d.rep_stage + (size_t) kWin * ckv_rb();
+                        x.src[1] = (*A.ik)[(size_t) l.dev] + (size_t) g_first * ik_rb();   // (waihola H2)
                         x.dst[1] = sr.x_stage + x_cap() * ckv_rb();
                         x.bytes[1] = (size_t) ng * ik_rb();
                         x.n = 2;
-                        if (ng > 0)
-                            rep_gather(d.rep_stage + (size_t) kWin * ckv_rb(), (*A.ik)[(size_t) l.dev], d.ng_dev + 1,
-                                       ik_rb(), (size_t) ng * ik_rb(), s);
                     }
                     xfer_put(x, sr.x_flag, wp.win, d.xcnt, s);
                 }
@@ -23122,9 +23117,9 @@ struct Model::Impl {
               kv_rows(A.win, d.ext, p0, g.win, HD, kvr, T, HD, HD, fk, kbak, klog, undo_h(), s, qp ? d.q : nullptr,
                       qp ? d.q_fin_n : 0, HD, qp ? &d.q_fin : nullptr))) {
             if (qp) finish(d.q, d.q_fin_n, HD, HD, d.q_fin, s);
-            ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s, l.mtp ? nullptr : pd);   // (a block's ring: its rows as they lie)
+            ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s, nullptr);   // (waihola H1: host p0)   // (a block's ring: its rows as they lie)
             finish(kvr, T, HD, HD, fk, s);
-            if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, kbak, klog, undo_h(), pd);
+            if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, kbak, klog, undo_h(), nullptr);   // (waihola H1: host p0)
         }
         AttnRows ar;
         for (int t = 0; t < T; ++t) {
